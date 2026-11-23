@@ -100,6 +100,10 @@ def main(argv=None):
     p.add_argument("--terms", choices=("default", "paper"), default="default",
                    help="paper: the paper's terms and trajectory-figure colours (Korean)")
     p.add_argument("--out", default="outputs/strike_filter_snapshots")
+    p.add_argument("--plans_json", type=int, default=0,
+                   help="1: the JSON also holds every variant's 3-s plan (lambda = 0) as point sequences, the chosen "
+                        "candidate's plan and chaser prediction, and the certification recorded during the run "
+                        "(eval_strike_filter.py --traj_extra 1), which is exact where the recheck starts from a fresh memory")
     a = p.parse_args(argv)
 
     import strike_episode_viz as viz
@@ -165,6 +169,36 @@ def main(argv=None):
                         "terminal_ok": term_ok.astype(int).tolist(), "lambdas": lams.tolist(), "variants": list(filt.variant_labels),
                         "chosen": None if pick is None else {"variant": pick[0], "lambda": float(lams[pick[1]])},
                         "recorded": {"status": rec_status, "lambda": rec_lam, "variant": rec_k}})
+        if a.plans_json:
+            li0 = len(lams) - 1
+            plans = []
+            for k, r in enumerate(res):
+                xs = np.concatenate([np.asarray(r["x1"][li0])[None], np.asarray(r["states"][li0])])
+                hov = bool(r["hover_end"][li0])
+                plans.append({"variant": k, "label": labels[k], "certified": bool(cert[k, li0]),
+                              "path_ok": bool(path_ok[k, li0]), "terminal_ok": bool(term_ok[k, li0]),
+                              "x": np.round(xs[:, 0], 4).tolist(), "y": np.round(xs[:, 1], 4).tolist(),
+                              "z": np.round(xs[:, 2], 4).tolist(), "end": "hover" if hov else "brake",
+                              "end_point": np.round(np.asarray(r["anchor_end"][li0])[:3] if hov
+                                                    else np.asarray(r["brake_point"][li0])[:3], 4).tolist()})
+            extra = {"plan_dt": float(q.dt), "plans_lambda0": plans, "drone": {"pos": np.round(q.pos[s, j], 4).tolist(),
+                     "vel": np.round(q.vel[s, j], 4).tolist()},
+                     "chasers": [np.round(q.ch[s, j, c], 4).tolist() for c in range(q.ch.shape[2]) if q.on[j, c] > 0.5],
+                     "hover_radius_xy": rho_xy}
+            if pick is not None:
+                r = res[pick[0]]
+                xs = np.concatenate([np.asarray(r["x1"][pick[1]])[None], np.asarray(r["states"][pick[1]])])
+                extra["chosen_plan"] = {"x": np.round(xs[:, 0], 4).tolist(), "y": np.round(xs[:, 1], 4).tolist(),
+                                        "z": np.round(xs[:, 2], 4).tolist(),
+                                        "chaser_prediction": [{"x": np.round(np.asarray(r["chasers"][pick[1]])[:, c, 0], 4).tolist(),
+                                                               "y": np.round(np.asarray(r["chasers"][pick[1]])[:, c, 1], 4).tolist()}
+                                                              for c in range(q.ch.shape[2]) if q.on[j, c] > 0.5]}
+            zr = np.load(Path(a.replay) / "strike_filter_traj.npz", allow_pickle=True)
+            if f"{a.mode}/certified" in zr.files:
+                jr = {int(e): i for i, e in enumerate(zr["episode_index"])}[a.episode]
+                extra["certified_recorded"] = np.asarray(zr[f"{a.mode}/certified"][s, jr]).reshape(n_var, len(lams)).astype(int).tolist()
+                extra["recheck_equals_recorded"] = bool(np.array_equal(np.asarray(extra["certified_recorded"]), cert.astype(int)))
+            records[-1].update(extra)
         print(f"[snapshot] episode {a.episode} t {s * q.dt:.2f} s: chosen "
               + ("none" if pick is None else f"variant {pick[0]} lambda {lams[pick[1]]:g}")
               + f"; recorded {rec_status}, lambda {rec_lam:g}, variant {rec_k}", flush=True)

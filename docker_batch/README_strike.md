@@ -7,6 +7,19 @@ x 32–37 m, 15 s episodes.
 (tables and per-episode records), the report tables, and the paper's tables, figures and trajectory figures
 (`results/strike_reduced/final/README.md`). Use it as `ROOT` for the scripts below, e.g.
 `ROOT=results/strike_reduced/final/run STEPS=tables bash docker_batch/run_strike_paper.sh`.
+
+**After the report (2026-11-01): `docker_batch/README_strike_improve.md`.**
+- Additions:
+  - the look-ahead heading search for the nominal (`--pursuit_detour 3 --pursuit_search 1`);
+  - early-escape variants (`[3.5, ±60, 6]`) and the zero-slack fallback;
+  - the λ ramp (`lam_rise_max`);
+  - their GPU rounds on 1000 scenes × 2 seeds (`results/strike_reduced/improvements_gpu/`);
+  - the lost-certificate study (`results/strike_reduced/lost_certificate/`) and the CPU screens.
+- Recommended setting: PS2 + heading search + early escapes, 99.70 % strikes, no contact. It is an evaluation
+  setting; the report's models are unchanged.
+- The task files, `run_strike_final.sh` and this section's pipeline remain the report's (original chaser 0.4 m, 2 m/s).
+- Not included: the retraining pipeline on that setting (env options and the `*_search.json` task files, never run).
+
 One driver trains every stage for every seed on the GPU (one run at a time), evaluates everything on 1000 test scenes and
 writes the tables and figures:
 

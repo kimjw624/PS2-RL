@@ -43,7 +43,7 @@ from __future__ import annotations
 import json
 import pickle
 from pathlib import Path
-from typing import Callable, NamedTuple, Sequence
+from typing import Any, Callable, NamedTuple, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -78,6 +78,7 @@ class FilterInfo(NamedTuple):
     u_backup: Array
     correction: Array      # |u - u_nom| / scale
     held: Array            # continued with the held hover (latched anchor); guidance model: the evasion reflex is active
+    certified: Any = None  # guidance filter: which new candidates (variant-major: n_var x lambdas) were certified
 
 
 def local_scene(m: StrikeModel, x: Array, obst: Array, chaser_p: Array, chaser_on: Array,
@@ -92,7 +93,7 @@ def local_scene(m: StrikeModel, x: Array, obst: Array, chaser_p: Array, chaser_o
     dc = jnp.sqrt(jnp.sum((chaser_p - x[None, 0:3]) ** 2, axis=1))
     on = jnp.where(dc <= ball_range, chaser_on, 0.0)
     balls = jnp.concatenate([chaser_p, on[:, None]], axis=1)
-    order = jnp.argsort(jnp.where(on > 0.5, dc, 1e9))
+    order = jnp.argsort(jnp.where(on > 0.5, dc, 1e9))[: cfg.n_chaser_slots]   # more chasers than slots: the nearest
     view = join_scene(near, balls[order])
     return (view, order) if return_order else view
 
@@ -336,6 +337,8 @@ def _make_guidance_filter(m: StrikeModel, backup: Callable, params, lams, nv: in
         raise ValueError("guidance learned_alone needs a backup trained with moving chasers (strike chaser_set 'guidance')")
     n = int(round(g.horizon / cfg.dt))
     n_first = int(cfg.num_steps)                # the learned-alone variant: Phase I's C_N horizon N = T / dt
+    if g.lambda_grid:                           # guidance.lambda_grid replaces make_filter's blends (0 always included)
+        lams = jnp.asarray(sorted(set(float(v) for v in g.lambda_grid) | {0.0}, reverse=True), jnp.float32)
     n_ch = int(cfg.n_chaser_slots)
     scene_of = backup_scene_fn(m, arena)
     reflex = make_reflex(m, g, arena)
@@ -346,7 +349,7 @@ def _make_guidance_filter(m: StrikeModel, backup: Callable, params, lams, nv: in
     #            terminal condition below.
     variants = ([("alone", False, None)] if g.learned_alone else []) + [("blend", False, reflex)] + \
                ([("blend", True, reflex)] if g.lqr_alternative else []) + \
-               [("blend", False, make_reflex(m, g, arena, sr, ang)) for sr, ang in g.escape_variants]
+               [("blend", False, make_reflex(m, g, arena, *e)) for e in g.escape_variants]
     n_var = len(variants)
     k_lqr = next((i for i, v in enumerate(variants) if v[1]), -1)
     no_balls = jnp.zeros((cfg.n_chaser_slots, 4), jnp.float32)
@@ -423,33 +426,39 @@ def _make_guidance_filter(m: StrikeModel, backup: Callable, params, lams, nv: in
             return certified_first_hit(x0, chc0, ch0, on, sv, obst, hit0, a00, h_min, k)
 
         def body(c, _):
-            x, chc, chp, hit, a0, worst = c
+            x, chc, chp, hit, a0, worst, zw = c
             u, hit, a0, _ = action(x, chc, on, sv, obst, hit, a0, k)
             xn = plant_step(m, x, u)
             chn = pursue(m, chp, x[0:3])
-            return (xn, pursue(m, chc, x[0:3]), chn, hit, a0, jnp.minimum(worst, safe_margin(xn, chn, on, obst, h_min))), None
+            return (xn, pursue(m, chc, x[0:3]), chn, hit, a0, jnp.minimum(worst, safe_margin(xn, chn, on, obst, h_min)),
+                    jnp.minimum(zw, safe_margin(xn, chn, on, obst, 0.0))), None
 
         worst0 = safe_margin(x0, ch0, on, obst, h_min)
-        (xN, _, chN, hit, a0, worst), _ = jax.lax.scan(body, (x0, chc0, ch0, hit0, a00, worst0), None, length=n)
+        z0 = safe_margin(x0, ch0, on, obst, 0.0)
+        (xN, _, chN, hit, a0, worst, zw), _ = jax.lax.scan(body, (x0, chc0, ch0, hit0, a00, worst0, z0), None, length=n)
         score = jnp.minimum(worst, jnp.min(h_chasers(m, g, xN[0:3], xN[3:6], chN, on)) - h_min)
-        return (worst >= 0.0) & terminal(xN, chN, on, obst, hit, a0, h_min), score
+        ok0 = (zw >= 0.0) & terminal(xN, chN, on, obst, hit, a0, 0.0)          # on the safe set itself (zero slack)
+        return (worst >= 0.0) & terminal(xN, chN, on, obst, hit, a0, h_min), score, ok0
 
     def certified_first_hit(x0, chc0, ch0, on, sv, obst, hit0, a00, h_min, k):
         """The Phase-I criterion: the composed backup reaches the base set (with the chasers) within N steps and stays
         in the safe set until then (score: the worst margin until then, -1 if B is not reached)."""
         def body(c, _):
-            x, chc, chp, hit, a0, done, worst = c
+            x, chc, chp, hit, a0, done, worst, zw = c
             u, hit, a0, _ = action(x, chc, on, sv, obst, hit, a0, k)
             xn = plant_step(m, x, u)
             chn = pursue(m, chp, x[0:3])
             worst = jnp.where(done, worst, jnp.minimum(worst, safe_margin(xn, chn, on, obst, h_min)))
+            zw = jnp.where(done, zw, jnp.minimum(zw, safe_margin(xn, chn, on, obst, 0.0)))
             done = done | in_B(xn, chn, on, obst, hit, a0)[0]
-            return (xn, pursue(m, chc, x[0:3]), chn, hit, a0, done, worst), None
+            return (xn, pursue(m, chc, x[0:3]), chn, hit, a0, done, worst, zw), None
 
         done0 = in_B(x0, ch0, on, obst, hit0, a00)[0]
         worst0 = safe_margin(x0, ch0, on, obst, h_min)
-        (_, _, _, _, _, done, worst), _ = jax.lax.scan(body, (x0, chc0, ch0, hit0, a00, done0, worst0), None, length=n_first)
-        return done & (worst >= 0.0), jnp.where(done, worst, jnp.minimum(worst, -1.0))
+        z0 = safe_margin(x0, ch0, on, obst, 0.0)
+        (_, _, _, _, _, done, worst, zw), _ = jax.lax.scan(body, (x0, chc0, ch0, hit0, a00, done0, worst0, z0), None,
+                                                           length=n_first)
+        return done & (worst >= 0.0), jnp.where(done, worst, jnp.minimum(worst, -1.0)), done & (zw >= 0.0)
 
     def terminal(xN, chN, on, obst, hit, a0, h_min=0.0):
         """Ends where it can hover clear (held anchor or base set) or brake clear (mid-escape), with h_c >= 0."""
@@ -463,25 +472,28 @@ def _make_guidance_filter(m: StrikeModel, backup: Callable, params, lams, nv: in
 
     def fresh_view(x, obst, chaser_p, chaser_on):
         view, order = fresh_parts(x, obst, chaser_p, chaser_on)
-        return jnp.concatenate([view, jnp.zeros(5, view.dtype), order.astype(view.dtype), chaser_p.reshape(-1)])
+        return jnp.concatenate([view, jnp.zeros(5, view.dtype), order.astype(view.dtype), chaser_p.reshape(-1),
+                                jnp.array([0.0, 1.0], view.dtype)])            # escape latch flag, blend allowance
 
     def comm_order(committed):
         return jnp.clip(jnp.round(committed[nv + 5:nv + 5 + n_ch]).astype(jnp.int32), 0, n_ch - 1)
 
-    def comm_chasers(committed):
-        return committed[nv + 5 + n_ch:nv + 5 + 4 * n_ch].reshape(n_ch, 3)
+    def comm_chasers(committed, n_c):
+        """The plan's chaser prediction: every chaser (n_c of them, possibly more than the n_ch backup slots)."""
+        return committed[nv + 5 + n_ch:nv + 5 + n_ch + 3 * n_c].reshape(n_c, 3)
 
     n_l = int(lams.shape[0])
 
     def filt(x, u_nom, obst, chaser_p, chaser_on, committed):
         """committed: [backup view, held anchor (3), latch flag, backup variant index, chaser slot order, the plan's chaser
-        prediction (C, 3)]."""
+        prediction (C, 3), the escape latch flag (guidance.escape_latch_on), the blend allowance (guidance.lam_rise_max;
+        1 = no limit)]."""
         view, prior_a0 = committed[:nv], committed[nv:nv + 3]
         k_c = jnp.clip(jnp.round(committed[nv + 4]).astype(jnp.int32), 0, n_var - 1)
         order_c = comm_order(committed)
         # the committed plan's controls see the chasers where its certificate predicted them (exact replay), or the
         # chasers as they are now (guidance.committed_prediction off: the earlier behaviour)
-        chc_c = comm_chasers(committed) if g.committed_prediction else chaser_p
+        chc_c = comm_chasers(committed, chaser_p.shape[0]) if g.committed_prediction else chaser_p
         hit_x, a0_x = init_carry(x, committed[nv + 3] > 0.5, prior_a0, obst)
         fresh, order_f = fresh_parts(x, obst, chaser_p, chaser_on)
         sv_f, sv_c = (fresh, order_f), (view, order_c)
@@ -493,43 +505,79 @@ def _make_guidance_filter(m: StrikeModel, backup: Callable, params, lams, nv: in
             h0, a00 = init_carry(x1, hit_x, a0_x, obst)
             return certified(x1, chc1, ch1, chaser_on, sv, obst, h0, a00, h_min, k)
 
-        ubs, sigs, cands, kinds, lam_all, goods, scores = [], [], [], [], [], [], []
+        ubs, sigs, cands, kinds, lam_all, goods, scores, goods0 = [], [], [], [], [], [], [], []
         for k in range(n_var):
             ub, _, _, sig = action(x, chaser_p, chaser_on, sv_f, obst, hit_x, a0_x, k)
             ck = jnp.clip(lams[:, None] * u_nom[None, :] + (1.0 - lams[:, None]) * ub[None, :], m.low, m.high)
-            gk, sk = jax.vmap(lambda u: cert_from(u, sv_f, g.fresh_margin, k))(ck)
-            ubs.append(ub); sigs.append(sig); cands.append(ck); goods.append(gk); scores.append(sk)
+            gk, sk, gk0 = jax.vmap(lambda u: cert_from(u, sv_f, g.fresh_margin, k))(ck)
+            ubs.append(ub); sigs.append(sig); cands.append(ck); goods.append(gk); scores.append(sk); goods0.append(gk0)
             kinds.append(jnp.full((n_l,), k, jnp.int32)); lam_all.append(lams)
         cands, kinds, lam_all = jnp.concatenate(cands), jnp.concatenate(kinds), jnp.concatenate(lam_all)
-        good, scores = jnp.concatenate(goods), jnp.concatenate(scores)
+        good, scores, good0 = jnp.concatenate(goods), jnp.concatenate(scores), jnp.concatenate(goods0)
         # ties (same blend certified by several variants): the earlier variant, or the hover LQR if preferred
         tie = 1e-4 * (n_var - kinds).astype(jnp.float32)
         if g.prefer_lqr_on_ties and k_lqr >= 0:
             tie = tie + jnp.where(kinds == k_lqr, 1e-3, 0.0)
-        i = jnp.argmax(jnp.where(good, lam_all + tie, -1.0))                   # largest certified blend
+        if g.prefer_committed_variant:
+            tie = tie + jnp.where(kinds == k_c, 2e-3, 0.0)
+        cap = committed[-1]
+        if g.escape_latch_on > 0.0:
+            h_now = jnp.min(h_chasers(m, g, x[0:3], x[3:6], chaser_p, chaser_on))
+            latch = jnp.where(h_now < g.escape_latch_on, 1.0,
+                              jnp.where(h_now > g.escape_latch_off, 0.0, committed[-2]))
+            cap = jnp.where(latch > 0.5, 0.0, cap)
+        else:
+            latch = jnp.zeros((), x.dtype)
+        if g.select_by not in ("lambda", "deviation"):
+            raise ValueError(f"guidance select_by must be 'lambda' or 'deviation', got {g.select_by!r}")
+        if g.lam_rise_max > 0.0 or g.escape_latch_on > 0.0 or g.select_by == "deviation":
+            # the best certified candidate up to the allowance; if only larger blends are certified, the smallest of those
+            # (the allowance never blocks a certificate). The allowance follows the applied blend and rises by
+            # lam_rise_max per step, so after a cut the blend comes back as a ramp instead of jumping to 1.
+            within = lam_all <= cap + 1e-6
+            if g.select_by == "deviation":
+                base = -jnp.sqrt(jnp.sum(((cands - u_nom[None, :]) / m.scale) ** 2, axis=1)) + 1e-3 * lam_all
+            else:
+                base = lam_all
+            key = jnp.where(good & within, base + tie, jnp.where(good, -1e6 - lam_all + tie, -1e9))
+        else:
+            key = jnp.where(good, lam_all + tie, -1.0)
+        i = jnp.argmax(key)                                                     # largest certified blend
         ok_f = jnp.any(good)
         # continuation: the committed variant with its frozen view
         conts = [action(x, chc_c, chaser_on, sv_c, obst, hit_x, a0_x, k) for k in range(n_var)]
         u_cs = jnp.stack([c[0] for c in conts])
         sig_cs = jnp.stack([c[3] for c in conts])
-        okc, scc = zip(*[cert_from(u_cs[k], sv_c, 0.0, k, chc1_c) for k in range(n_var)])
+        okc, scc, _ = zip(*[cert_from(u_cs[k], sv_c, 0.0, k, chc1_c) for k in range(n_var)])
         u_c, sig_c = u_cs[k_c], sig_cs[k_c]
         ok_c, score_c = jnp.stack(okc)[k_c], jnp.stack(scc)[k_c]
+        # neither: a new plan certified on the safe set itself (guidance.fallback_zero_slack), the largest such blend
+        ok_z = ~ok_f & ~ok_c & jnp.any(good0) & g.fallback_zero_slack
+        i_z = jnp.argmax(jnp.where(good0, lam_all + tie, -1.0))
         # no certificate at all: the candidate (or the committed plan) with the largest worst-case margin
         j = jnp.argmax(scores)
-        use_j = ~ok_f & ~ok_c & (scores[j] > score_c) & g.best_effort_fallback
-        take_f = ok_f | use_j
-        i = jnp.where(ok_f, i, j)
+        use_j = ~ok_f & ~ok_c & ~ok_z & (scores[j] > score_c) & g.best_effort_fallback
+        take_f = ok_f | ok_z | use_j
+        i = jnp.where(ok_f, i, jnp.where(ok_z, i_z, j))
         u = jnp.where(take_f, cands[i], u_c)
         h1, a01 = init_carry(plant_step(m, x, u), hit_x, a0_x, obst)
         new_k = jnp.where(take_f, kinds[i], k_c)
+        if g.lam_rise_max > 0.0 or g.escape_latch_on > 0.0:
+            lam_app = jnp.where(ok_f | ok_z, lam_all[i], 0.0)
+            binding = jnp.any(good & (lam_all > cap + 1e-6))      # the allowance held back a certified larger blend
+            rise = g.lam_rise_max if g.lam_rise_max > 0.0 else 1.0       # latch alone: back to full blends at once
+            allow_n = jnp.minimum(1.0, jnp.maximum(jnp.where(binding, cap, lam_app), lam_app) + rise)
+        else:
+            allow_n = jnp.ones((), x.dtype)
         new_comm = jnp.concatenate([jnp.where(take_f, fresh, view), a01, h1.astype(view.dtype)[None],
                                     new_k.astype(view.dtype)[None], jnp.where(take_f, order_f, order_c).astype(view.dtype),
-                                    jnp.where(take_f, ch1, chc1_c).reshape(-1)])
+                                    jnp.where(take_f, ch1, chc1_c).reshape(-1), latch.astype(view.dtype)[None],
+                                    allow_n.astype(view.dtype)[None]])
         ub_f = jnp.stack(ubs)[kinds[i]]
-        info = FilterInfo(lam=jnp.where(ok_f, lam_all[i], 0.0), no_certificate=~(ok_f | ok_c), used_committed=~ok_f & ok_c,
-                          u_backup=jnp.where(ok_f, ub_f, u_c), correction=jnp.sqrt(jnp.sum(((u - u_nom) / m.scale) ** 2)),
-                          held=jnp.where(ok_f, jnp.stack(sigs)[kinds[i]], sig_c) > 0.0)
+        info = FilterInfo(lam=jnp.where(ok_f | ok_z, lam_all[i], 0.0), no_certificate=~(ok_f | ok_c | ok_z),
+                          used_committed=~ok_f & ok_c, u_backup=jnp.where(ok_f | ok_z, ub_f, u_c),
+                          correction=jnp.sqrt(jnp.sum(((u - u_nom) / m.scale) ** 2)),
+                          held=jnp.where(ok_f | ok_z, jnp.stack(sigs)[kinds[i]], sig_c) > 0.0, certified=good)
         return u, info, new_comm
 
     def explain(x, obst, chaser_p, chaser_on, committed, k: int = 0):
@@ -601,7 +649,8 @@ def _make_guidance_filter(m: StrikeModel, backup: Callable, params, lams, nv: in
     filt.variant_labels = ((["learned alone"] if g.learned_alone else [])
                            + [f"learned + escape ({g.escape_speed_ratio:g} v_c, 0 deg)"]
                            + ([f"hover LQR + escape ({g.escape_speed_ratio:g} v_c, 0 deg)"] if g.lqr_alternative else [])
-                           + [f"learned + escape ({sr:g} v_c, {ang:+g} deg)" for sr, ang in g.escape_variants])
+                           + [f"learned + escape ({e[0]:g} v_c, {e[1]:+g} deg" + (f", from h_c {e[2]:g} m" if len(e) > 2 else "")
+                              + ")" for e in g.escape_variants])
     filt.k_index = nv + 4
     return filt
 

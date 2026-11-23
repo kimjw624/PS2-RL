@@ -47,9 +47,11 @@ MODE_L = {"none": "no filter", "lqr": "filter, hover-LQR backup", "learned": "fi
 CHASER, TARGET, OBS_FILL, OBS_EDGE = "#1baf7a", "#eb6834", "#c9c7c0", "#6b6a65"
 
 
-def pursuit_controller(m, cruise: float, kv: float = 2.5, katt: float = 10.0, kyaw: float = 3.0, tilt_max_deg: float = 50.0):
-    """Batched straight-line pursuit (ps2rl.envs.strike_pursuit)."""
-    return jax.vmap(make_pursuit(m, cruise, kv, katt, kyaw, tilt_max_deg))
+def pursuit_controller(m, cruise: float, kv: float = 2.5, katt: float = 10.0, kyaw: float = 3.0, tilt_max_deg: float = 50.0,
+                       detour_radius: float = 0.0, **detour):
+    """Batched pursuit (ps2rl.envs.strike_pursuit): straight line, around the chasers with detour_radius > 0, or the
+    look-ahead heading search (detour_search=True; also obstacles and walls)."""
+    return jax.vmap(make_pursuit(m, cruise, kv, katt, kyaw, tilt_max_deg, detour_radius, **detour))
 
 
 def outline(o, n=90):
@@ -68,6 +70,26 @@ def main(argv=None):
     p.add_argument("--nominal", choices=("pursuit", "striker"), default="pursuit")
     p.add_argument("--striker_run", default="", help="Phase-II striker run directory (--nominal striker)")
     p.add_argument("--cruise", type=float, default=6.0, help="pursuit speed [m/s]")
+    p.add_argument("--pursuit_detour", type=float, default=None,
+                   help="> 0: the pursuit (nominal, or the residual striker's base) goes around chasers that block the line "
+                        "to the target, keeping this radius [m] (strike_pursuit detour_radius); 0: straight line "
+                        "(default: the striker's own env pursuit_detour, else 0)")
+    p.add_argument("--pursuit_search", type=int, default=None,
+                   help="1: the pursuit flies the smallest turn of the target direction whose look-ahead ray is clear of "
+                        "obstacles, walls and (with --pursuit_detour R) chasers (strike_pursuit detour_search) "
+                        "(default: the striker's own env pursuit_search, else 0)")
+    p.add_argument("--pursuit_search_lookahead", type=float, default=None,
+                   help="[m] look-ahead of --pursuit_search (default: the striker's env setting, else 6)")
+    p.add_argument("--pursuit_search_margin", type=float, default=None,
+                   help="[m] clearance of the look-ahead ray from obstacles and walls (--pursuit_search; default: the "
+                        "striker's env setting, else 1)")
+    p.add_argument("--pursuit_search_max_turn", type=float, default=120.0, help="[deg] largest turn (--pursuit_search)")
+    p.add_argument("--pursuit_search_wall_margin", type=float, default=-1.0,
+                   help="[m] clearance of the look-ahead ray from the arena walls (--pursuit_search; < 0: --pursuit_search_margin)")
+    p.add_argument("--pursuit_search_final", type=float, default=0.0,
+                   help="[m] > 0: within this horizontal distance of the target the pursuit flies straight (--pursuit_search)")
+    p.add_argument("--pursuit_search_heading_weight", type=float, default=0.0,
+                   help="> 0: --pursuit_search minimises |turn| + this x |angle to the velocity| (keeps going around one side)")
     p.add_argument("--modes", default="none lqr learned")
     p.add_argument("--fresh_hold", type=float, default=None,
                    help="chaser hold time [s] for new plans (default: the backup's strike.chaser_hold); continuation uses 0")
@@ -104,6 +126,10 @@ def main(argv=None):
     p.add_argument("--record_episodes", type=int, nargs="*", default=None,
                    help="record (GIFs, --save_traj) exactly these episodes while simulating every episode as the full "
                         "evaluation does: the recorded episodes are those of the evaluation, bit for bit on the same device")
+    p.add_argument("--traj_extra", type=int, default=0,
+                   help="1: with --save_traj, also record per step the guidance filter's certified candidates "
+                        "(n_var x lambdas), the env reward, the chaser velocities and the post-step distances (target, "
+                        "obstacle, chaser); extra outputs only, the simulation is unchanged")
     p.add_argument("--save_traj", type=int, default=0,
                    help="1: write strike_filter_traj.npz (paths of the drone, chasers and target of the recorded episodes, "
                         "per mode) for scripts/plot_strike_episodes.py; use with --only_episodes")
@@ -136,9 +162,18 @@ def main(argv=None):
     task = load_strike_task(a.task)
     ec = StrikeEnvConfig.from_dict({**task.get("env", {}), **(json.loads(a.env) if a.env else {}),
                                     "chaser_speed_scale": a.chaser_speed_scale, "chaser_leash": a.chaser_leash})
+    _sec = {}
     if a.nominal == "striker":           # the striker's observation settings (its network expects them)
         _sec = json.loads((Path(a.striker_run) / "configs.json").read_text()).get("env", {})
-        ec = ec.replace(**{k: _sec[k] for k in ("obs_hide_scene", "obs_guidance", "obs_pursuit_cruise") if k in _sec})
+        ec = ec.replace(**{k: _sec[k] for k in ("obs_hide_scene", "obs_guidance", "obs_pursuit_cruise", "pursuit_detour",
+                                                "pursuit_search", "pursuit_search_lookahead", "pursuit_search_margin")
+                           if k in _sec})
+    # the nominal's pursuit: the command line, else what the striker was trained with (its env block), else straight
+    _pick = lambda cli, key, dflt: cli if cli is not None else _sec.get(key, dflt)
+    a.pursuit_detour = float(_pick(a.pursuit_detour, "pursuit_detour", 0.0))
+    a.pursuit_search = int(bool(_pick(a.pursuit_search, "pursuit_search", False)))
+    a.pursuit_search_lookahead = float(_pick(a.pursuit_search_lookahead, "pursuit_search_lookahead", 6.0))
+    a.pursuit_search_margin = float(_pick(a.pursuit_search_margin, "pursuit_search_margin", 1.0))
     ec = ec.replace(residual_cruise=0.0)  # the environment receives full commands here (a residual is added below)
     gcfg = GuidanceConfig.from_dict(json.loads(a.guidance) if a.guidance else {})
     arena = (0.0, ec.arena_x, ec.arena_y_half, ec.z_max)
@@ -160,9 +195,15 @@ def main(argv=None):
     ep_keys = (lambda k: jax.random.split(k, n_all)) if replay is None else (lambda k: jax.random.split(k, n_all)[replay])
     env = build_strike_env(m_env, ec, pool=pool)
 
+    detour = dict(detour_search=bool(a.pursuit_search), detour_lookahead=a.pursuit_search_lookahead,
+                  detour_margin=a.pursuit_search_margin,
+                  detour_wall_margin=a.pursuit_search_wall_margin if a.pursuit_search_wall_margin >= 0 else a.pursuit_search_margin,
+                  detour_final_dist=a.pursuit_search_final,
+                  detour_max_turn_deg=a.pursuit_search_max_turn, detour_heading_weight=a.pursuit_search_heading_weight,
+                  arena=arena[:3])
     if a.nominal == "pursuit":
-        pur = pursuit_controller(m_env, a.cruise)
-        nominal = lambda es, obs: pur(es.x, es.target_p, es.target_v)
+        pur = pursuit_controller(m_env, a.cruise, detour_radius=a.pursuit_detour, **detour)
+        nominal = lambda es, obs: pur(es.x, es.target_p, es.target_v, es.chaser_p, es.chaser_on, es.obst)
         nom_label = f"straight-line pursuit at {a.cruise:g} m/s"
     else:
         sr = Path(a.striker_run)
@@ -174,11 +215,24 @@ def main(argv=None):
         s_lo, s_hi = action_bounds(m_env, sec)                     # residual striker: a correction on pursuit
         s_act = lambda obs: jnp.clip(actor_mean_action(sp, obs, m_env.scale, acfg, action_low=s_lo, action_high=s_hi), s_lo, s_hi)
         if sec.residual_cruise > 0.0:
-            base = pursuit_controller(m_env, sec.residual_cruise)
-            nominal = lambda es, obs: jnp.clip(base(es.x, es.target_p, es.target_v) + s_act(obs), m.low, m.high)
+            base = pursuit_controller(m_env, sec.residual_cruise, detour_radius=a.pursuit_detour, **detour)
+            nominal = lambda es, obs: jnp.clip(base(es.x, es.target_p, es.target_v, es.chaser_p, es.chaser_on, es.obst)
+                                               + s_act(obs),
+                                               m.low, m.high)
         else:
             nominal = lambda es, obs: s_act(obs)
         nom_label = f"striker {sr.name}" + (f" (residual on pursuit at {sec.residual_cruise:g} m/s)" if sec.residual_cruise > 0 else "")
+    pursuit_opts = {"detour_radius": a.pursuit_detour, "search": bool(a.pursuit_search),
+                    "search_lookahead": a.pursuit_search_lookahead, "search_margin": a.pursuit_search_margin,
+                    "search_max_turn_deg": a.pursuit_search_max_turn, "search_heading_weight": a.pursuit_search_heading_weight,
+                    "search_wall_margin": a.pursuit_search_wall_margin, "search_final": a.pursuit_search_final}
+    if a.pursuit_search:
+        nom_label += (f"; pursuit: heading search (look-ahead {a.pursuit_search_lookahead:g} m, margin {a.pursuit_search_margin:g} m"
+                      f", chasers {a.pursuit_detour:g} m, heading weight {a.pursuit_search_heading_weight:g}"
+                      + (f", wall margin {a.pursuit_search_wall_margin:g} m" if a.pursuit_search_wall_margin >= 0 else "")
+                      + (f", straight within {a.pursuit_search_final:g} m" if a.pursuit_search_final > 0 else "") + ")")
+    elif a.pursuit_detour > 0.0:
+        nom_label += f"; pursuit: chaser detour {a.pursuit_detour:g} m"
 
     filters, k_idx, v_labels = {}, {}, {}
     # the filter's chaser: the task's actual chaser (env actual_chaser_*), the backup keeps its training model
@@ -209,6 +263,7 @@ def main(argv=None):
         src = f1 if hasattr(f1, "k_index") else getattr(f1, "safeguard", None)
         k_idx[mode] = getattr(src, "k_index", None)
         v_labels.setdefault("labels", list(getattr(src, "variant_labels", [])))
+        v_labels.setdefault("lambdas", [float(v) for v in getattr(src, "lambdas", [])])
     cfg = m_f.cfg                                 # the task's chaser for the drawings and the table
     n_tr = n_ep if (a.gif_pick != "first" or replay is not None or a.save_traj) else max(int(a.n_show), int(a.gif))
     gif_pos = None                                # --gif_scenes as positions in the simulated batch
@@ -237,7 +292,13 @@ def main(argv=None):
         es, obs = env.reset_batched(ep_keys(key))
         z = jnp.zeros((n_ep,))
         acc0 = {"len": z, "t_strike": z, "lam": z, "no_cert": z, "committed": z, "min_chaser": z + 1e3, "min_obstacle": z + 1e3,
-                **{k: z for k in OUTCOMES}}
+                **{k: z for k in OUTCOMES},
+                # smoothness of the applied command (filter chattering): steps the filter changed the command, switches
+                # between kept and changed, sum |d lambda|, sum ||du / scale|| of the applied and of the nominal command,
+                # backup-variant switches while the filter acts; the *_prev entries carry the last step's values
+                "active": z, "toggles": z, "dlam": z, "du": z, "du_nom": z, "vsw": z,
+                "act_prev": z, "lam_prev": z + 1.0, "kv_prev": z - 1.0, "u_prev": jnp.zeros((n_ep, 4)), "un_prev": jnp.zeros((n_ep, 4))}
+        u_scale = jnp.asarray(m.scale, jnp.float32)
         comm0 = filters[mode][1](es.x, es.obst, ball_c(es), on_f(es)) if mode != "none" else jnp.zeros((n_ep, 1))
 
         def body(c, k):
@@ -253,9 +314,22 @@ def main(argv=None):
                 lam, nocert, used_c = info.lam, info.no_certificate, info.used_committed
                 held, corr = info.held, info.correction
                 kv = comm[:, k_idx[mode]] if k_idx.get(mode) is not None else -jnp.ones((n_ep,))
-            es2, _, obs_out, _, done, info2 = env.step_batched(es, u, ep_keys(jax.random.fold_in(key, k)))
+            es2, _, obs_out, rew, done, info2 = env.step_batched(es, u, ep_keys(jax.random.fold_in(key, k)))
             al = alive.astype(jnp.float32)
-            acc = {"len": acc["len"] + al, "lam": acc["lam"] + al * lam, "no_cert": acc["no_cert"] + al * nocert,
+            act = ((lam < 0.999) | used_c | nocert).astype(jnp.float32)
+            first = (es.steps == 0) | (k == 0)
+            u_p = jnp.where(first[:, None], u, acc["u_prev"])
+            un_p = jnp.where(first[:, None], u_nom, acc["un_prev"])
+            act_p = jnp.where(first, act, acc["act_prev"])
+            lam_p = jnp.where(first, lam, acc["lam_prev"])
+            kv_p = jnp.where(first, kv, acc["kv_prev"])
+            smooth = {"active": acc["active"] + al * act, "toggles": acc["toggles"] + al * jnp.abs(act - act_p),
+                      "dlam": acc["dlam"] + al * jnp.abs(lam - lam_p),
+                      "du": acc["du"] + al * jnp.sqrt(jnp.sum(((u - u_p) / u_scale) ** 2, axis=-1)),
+                      "du_nom": acc["du_nom"] + al * jnp.sqrt(jnp.sum(((u_nom - un_p) / u_scale) ** 2, axis=-1)),
+                      "vsw": acc["vsw"] + al * act * act_p * (kv != kv_p),
+                      "act_prev": act, "lam_prev": lam, "kv_prev": kv, "u_prev": u, "un_prev": u_nom}
+            acc = {**smooth, "len": acc["len"] + al, "lam": acc["lam"] + al * lam, "no_cert": acc["no_cert"] + al * nocert,
                    "committed": acc["committed"] + al * used_c,
                    "t_strike": jnp.where(alive & info2.strike, (k + 1).astype(jnp.float32), acc["t_strike"]),
                    "min_chaser": jnp.where(alive, jnp.minimum(acc["min_chaser"], info2.min_chaser_dist), acc["min_chaser"]),
@@ -264,7 +338,12 @@ def main(argv=None):
             rec = (es.x[ridx, 0:3], es.chaser_p[ridx], es.target_p[ridx], lam[ridx], alive[ridx], ball_c(es)[ridx],
                    es.x[ridx, 3:6],
                    {"quat": es.x[ridx, 6:10], "u": u[ridx], "u_nom": u_nom[ridx], "nocert": nocert[ridx],
-                    "committed": used_c[ridx], "held": held[ridx], "variant": kv[ridx], "correction": corr[ridx]})
+                    "committed": used_c[ridx], "held": held[ridx], "variant": kv[ridx], "correction": corr[ridx],
+                    **({"reward": rew[ridx], "chaser_v": es.chaser_v[ridx], "dist_next": info2.dist[ridx],
+                        "d_obs_next": info2.min_obstacle_dist[ridx], "d_ch_next": info2.min_chaser_dist[ridx],
+                        **({"certified": info.certified[ridx]}
+                           if mode != "none" and getattr(info, "certified", None) is not None else {})}
+                       if a.traj_extra else {})})
             return (es2, obs_out, alive & ~done, acc, comm), rec
 
         (_, _, _, acc, _), rec = jax.lax.scan(body, (es, obs, jnp.ones((n_ep,), bool), acc0, comm0), jnp.arange(env.max_steps))
@@ -288,6 +367,12 @@ def main(argv=None):
                          "no_certificate_step_rate": float(acc["no_cert"].sum() / L.sum()),
                          "episodes_with_no_certificate": float((acc["no_cert"] > 0).mean()),
                          "committed_view_step_rate": float(acc["committed"].sum() / L.sum()),
+                         # command smoothness (per second of flight / ratio to the nominal command's own changes)
+                         "active_fraction": float(acc["active"].sum() / L.sum()),
+                         "toggles_per_s": float(acc["toggles"].sum() / (L.sum() * cfg.dt)),
+                         "dlam_per_s": float(acc["dlam"].sum() / (L.sum() * cfg.dt)),
+                         "du_ratio": float(acc["du"].sum() / max(float(acc["du_nom"].sum()), 1e-9)),
+                         "variant_switches_per_s": float(acc["vsw"].sum() / (L.sum() * cfg.dt)),
                          "wall_time_sec": time.time() - t0}
         recs[mode] = rec
         accs[mode] = acc
@@ -300,7 +385,12 @@ def main(argv=None):
                                   "committed_steps": acc["committed"].astype(int).tolist(),
                                   "kept_fraction": (acc["lam"] / L).round(4).tolist(),
                                   "min_chaser_dist": np.round(acc["min_chaser"], 3).tolist(),
-                                  "min_obstacle_dist": np.round(acc["min_obstacle"], 3).tolist()}
+                                  "min_obstacle_dist": np.round(acc["min_obstacle"], 3).tolist(),
+                                  "active_steps": acc["active"].astype(int).tolist(),
+                                  "toggles": acc["toggles"].astype(int).tolist(),
+                                  "dlam_sum": np.round(acc["dlam"], 3).tolist(),
+                                  "du_sum": np.round(acc["du"], 4).tolist(), "du_nom_sum": np.round(acc["du_nom"], 4).tolist(),
+                                  "variant_switches": acc["vsw"].astype(int).tolist()}
         has_ch = np.asarray(starts.chaser_on).max(axis=1) > 0.5          # scenes with at least one chaser
         for tag, sel in (("no_chaser", ~has_ch), ("with_chaser", has_ch)):
             results[mode][f"{tag}_episodes"] = int(sel.sum())
@@ -313,8 +403,11 @@ def main(argv=None):
               f"out {r['out_of_arena_rate']:.3f}] timeout {r['timeout_rate']:.3f} | kept {r['kept_fraction_mean']:.2f} "
               f"no-certificate steps {r['no_certificate_step_rate']:.4f} ({r['episodes_with_no_certificate']:.3f} of episodes) "
               f"| {r['wall_time_sec']:.0f} s", flush=True)
+        print(f"[{mode:7s}] smoothness: filter active {r['active_fraction']:.3f}, kept/changed switches "
+              f"{r['toggles_per_s']:.2f}/s, sum |dlam| {r['dlam_per_s']:.2f}/s, ||du|| / nominal {r['du_ratio']:.2f}, "
+              f"backup switches {r['variant_switches_per_s']:.2f}/s", flush=True)
 
-    meta = {"nominal": nom_label, "backup_run": str(a.backup_run), "episodes": n_all, "scene_seed": a.scene_seed,
+    meta = {"nominal": nom_label, "pursuit": pursuit_opts, "backup_run": str(a.backup_run), "episodes": n_all, "scene_seed": a.scene_seed,
             "only_episodes": ep_index.tolist() if replay is not None else None,
             "chaser_hold": cfg.chaser_hold, "backup_input_ranges": [o_rng, b_rng], "chaser_speed_scale": a.chaser_speed_scale, "fresh_hold": a.fresh_hold,
             "T": cfg.T, "ball_radius": cfg.ball_radius, "chaser_model": a.chaser_model, "reach_hold": a.reach_hold,
@@ -346,7 +439,9 @@ def main(argv=None):
                 "u_low": np.asarray(m.low), "u_high": np.asarray(m.high), "fresh_margin": gcfg.fresh_margin,
                 "fresh_obstacle_margin": gcfg.fresh_obstacle_margin, "horizon": gcfg.horizon,
                 "trigger_on": gcfg.trigger_on, "trigger_off": gcfg.trigger_off,
-                "variant_labels": np.array(v_labels.get("labels", []) or ["-"]), "filter_type": a.filter_type}
+                "variant_labels": np.array(v_labels.get("labels", []) or ["-"]), "filter_type": a.filter_type,
+                "lambdas": np.array(v_labels.get("lambdas", []) or [np.nan]), "contact_chaser": r_true + cfg.r_drone,
+                "fresh_hold": a.fresh_hold, "hover_latch": int(a.hover_latch)}
         for mode, rec_m in recs.items():
             pos, chp, tgp, lam, alive, bcp, vel = (np.asarray(v) for v in rec_m[:7])
             traj.update({f"{mode}/{k}": np.asarray(v) for k, v in rec_m[7].items()})

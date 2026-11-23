@@ -58,6 +58,21 @@ class GuidanceConfig:
     slide_along: bool = False       # near an obstacle / wall the escape direction loses its component into it
     best_effort_fallback: bool = False  # no certificate at all: apply the candidate (or the committed plan) whose
                                     # backup rollout keeps the largest worst-case margin, instead of the committed plan
+    fallback_zero_slack: bool = False  # no new plan with the slack below and the committed plan fails: accept a new plan
+                                    # certified on the safe set itself (h_c >= 0, obstacles / walls at contact distance,
+                                    # the committed plan's own standard) before declaring the certificate lost
+    # smoothing near the safety boundary (all off by default):
+    lam_rise_max: float = 0.0       # > 0: the applied blend may rise by at most this per step (it may always fall), so the
+                                    # filter does not toggle between full and reduced blends from one step to the next
+    prefer_committed_variant: bool = False  # equal blends certified with several backups: keep the committed plan's variant
+    lambda_grid: tuple = ()         # blends tried (empty: make_filter's lambdas, 1, 0.75, 0.5, 0.25, 0)
+    escape_latch_on: float = 0.0    # > 0 [m of h_c]: once the drone's h_c drops below this, only blend 0 (the backup with
+                                    # its escape reflex) is allowed until h_c rises above escape_latch_off: a decisive
+                                    # escape instead of riding the h_c boundary (the smallest certified blend if 0 is not)
+    escape_latch_off: float = 1.0   # [m of h_c] release of the escape latch
+    select_by: str = "lambda"       # among the certified candidates: "lambda" the largest blend (then the lowest backup
+                                    # index), "deviation" the smallest normalised correction ||(u - u_nom) / scale|| over
+                                    # all blends and backups (minimal correction across the backup family)
     fresh_obstacle_margin: float = 0.15  # [m] new plans also keep this much extra clearance from obstacles / walls (the
                                     # committed plan only the contact distance): slack for the reflex re-aiming
     fresh_margin: float = 0.2       # [m of h_c] new plans keep h_c >= this; the committed plan only h_c >= 0 (slack for the
@@ -77,7 +92,13 @@ class GuidanceConfig:
         if unknown:
             raise ValueError(f"unknown guidance keys {sorted(unknown)}")
         if "escape_variants" in d:
-            d["escape_variants"] = tuple((float(a), float(b)) for a, b in d["escape_variants"])
+            # (speed ratio, angle [deg]) or (speed ratio, angle, trigger_off [m of h_c]): an early-escape variant whose
+            # reflex starts below its own trigger_off (full weight below trigger_off - (trigger_off - trigger_on))
+            d["escape_variants"] = tuple(tuple(float(v) for v in e) for e in d["escape_variants"])
+            if any(len(e) not in (2, 3) for e in d["escape_variants"]):
+                raise ValueError("guidance escape_variants entries are [speed ratio, angle] or [speed ratio, angle, trigger_off]")
+        if "lambda_grid" in d:
+            d["lambda_grid"] = tuple(float(v) for v in d["lambda_grid"])
         return cls(**d)
 
     def as_dict(self) -> dict:
@@ -140,12 +161,17 @@ def velocity_track(m: StrikeModel, g: GuidanceConfig, x: Array, v_des: Array) ->
     return jnp.clip(jnp.concatenate([jnp.dot(a_des, zb)[None], w]), m.low, m.high)
 
 
-def make_reflex(m: StrikeModel, g: GuidanceConfig, arena: tuple, speed_ratio: float | None = None, angle_deg: float = 0.0):
+def make_reflex(m: StrikeModel, g: GuidanceConfig, arena: tuple, speed_ratio: float | None = None, angle_deg: float = 0.0,
+                trigger_off: float | None = None):
     """reflex(x, chaser_p, chaser_on, obst) -> (u, sigma): the escape command (escape speed, deflected by obstacles and
     walls) and its weight sigma in [0, 1] (0 above trigger_off, 1 below trigger_on); the filter blends
     u = (1 - sigma) u_backup + sigma u_escape, so the backup keeps handling obstacles while the threat is mild.
-    speed_ratio / angle_deg: an escape variant (default: escape_speed_ratio, straight away from the chaser)."""
+    speed_ratio / angle_deg: an escape variant (default: escape_speed_ratio, straight away from the chaser).
+    trigger_off: the variant's own trigger (default guidance.trigger_off; the ramp width trigger_off - trigger_on is kept),
+    e.g. an early escape that flees while there is still room around it."""
     cfg = m.cfg
+    t_off = float(g.trigger_off if trigger_off is None else trigger_off)
+    t_on = t_off - float(g.trigger_off - g.trigger_on)
     v_esc = escape_speed(m, g) if speed_ratio is None else float(speed_ratio * cfg.chaser_speed)
     ca, sa = float(np.cos(np.radians(angle_deg))), float(np.sin(np.radians(angle_deg)))
     clear = float(m.lqr.rho_xy + cfg.r_drone)
@@ -155,7 +181,7 @@ def make_reflex(m: StrikeModel, g: GuidanceConfig, arena: tuple, speed_ratio: fl
         h = h_chasers(m, g, p, v, chaser_p, chaser_on)
         j = jnp.argmin(h)
         hmin = h[j]
-        sigma = jnp.clip((g.trigger_off - hmin) / (g.trigger_off - g.trigger_on), 0.0, 1.0)
+        sigma = jnp.clip((t_off - hmin) / (t_off - t_on), 0.0, 1.0)
         away = p[0:2] - chaser_p[j, 0:2]
         away = away / (jnp.linalg.norm(away) + 1e-6)
         away = jnp.stack([ca * away[0] - sa * away[1], sa * away[0] + ca * away[1]])   # escape variant's direction
