@@ -121,8 +121,9 @@ ros2 launch ps2rl_px4_bridge ps2rl_cyl_online.launch.py config:=$CFG obstacles:=
 # D2 (optional baseline) the two-cylinder layout with the flown filter, straight: expected to stall in front of the
 #    cylinders until the 45 s timeout (sim: 85 % of episodes), then hover and land
 ros2 launch ps2rl_px4_bridge ps2rl_cyl_online.launch.py config:=$CFG obstacles:="1.5,-0.3,0.3;3.0,-1.0,0.3" goal:=4.6,-1.0 nominal:=straight policy_timeout:=45 label:=D2_S_650_flown_straight
-# D3 the two-cylinder layout with the family, straight: the sideways demo (sim: 15.3 s; swings left of both
-#    cylinders, up to y +0.9 m, then back to the goal at y -1.0). Needs room x -0.6..5.2 m, y -1.6..+1.6 m
+# D3 the two-cylinder layout with the family, straight: the sideways demo. The first cylinder sits on the straight
+#    line to the goal, so the vehicle may go round either side: left of both (sim, 15.3 s, up to y +0.9 m) or right,
+#    below the second (laptop SITL 2026-12-11: 17.8 s, down to y -2.2 m). Needs room x -0.6..5.2 m, y -2.8..+1.6 m
 ros2 launch ps2rl_px4_bridge ps2rl_cyl_online.launch.py config:=$CFG obstacles:="1.5,-0.3,0.3;3.0,-1.0,0.3" goal:=4.6,-1.0 nominal:=straight backup_family:=strike policy_timeout:=45 label:=D3_S_650_family
 # D4 (optional) S1 with the family, straight (sim: 8.1 s)
 ros2 launch ps2rl_px4_bridge ps2rl_cyl_online.launch.py config:=$CFG course:=S1 nominal:=straight backup_family:=strike policy_timeout:=45 label:=D4_S1_650_family
@@ -134,7 +135,8 @@ CSV has three more columns: `variant` (0 learned + reflex, 1 hover LQR + reflex)
 ## Every flight
 
 - Before: battery voltage (log_36 on 11/21 flew on a critical battery); RC in hand with the kill switch; the area
-  clear (x −0.6..5.2 m, y −1.6..+1.6 m east / north of the take-off point, 1.5 m up).
+  clear (x −0.6..5.2 m, y −2.8..+1.6 m east / north of the take-off point, 1.5 m up; the airframe's 0.52 m radius
+  included).
 - Abort (the node hovers in place, then lands): contact with a virtual cylinder, tilt > 35°, speed > 2 m/s, height
   < 0.3 m, odometry older than 0.5 s. PX4's offboard-loss action and RC take over stay as on 11/21.
 - After: the summary lines at the end of the log, and `~/ps2rl_flights/cyl_online_650/<time>-<label>/` (flight.csv,

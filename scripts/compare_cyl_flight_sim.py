@@ -90,6 +90,15 @@ def simulate(flight: dict, episodes: int, seed: int) -> dict:
             "y_max": np.nanmax(np.where(live, X[:, :, 1], np.nan), axis=0), "m": m}
 
 
+def _f(v, spec: str = ".2f") -> str:
+    """A number for the report, or "n/a" (e.g. no goal time: the flight timed out)."""
+    return "n/a" if v is None else format(v, spec)
+
+
+def _sim_goal(sg, spec: str = ".2f") -> str:
+    return "no episode reached the goal" if sg is None else f"{sg[0]:{spec}} s ({sg[1]:{spec}}..{sg[2]:{spec}})"
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("flights", nargs="+")
@@ -120,12 +129,12 @@ def main(argv=None):
         table.append(row)
         sg = row["sim_goal_s"]
         print(f"{f['name']}: {row['outcome']}")
-        print(f"  goal circle: flight {row['flight_goal_s']:.2f} s, sim {sg[0]:.2f} s ({sg[1]:.2f}..{sg[2]:.2f}), sim success "
+        print(f"  goal circle: flight {_f(row['flight_goal_s']) + (' s' if row['flight_goal_s'] is not None else '')}, sim {_sim_goal(sg)}, sim success "
               f"{r['success']:.2f}, contact {r['contact']:.2f}")
-        print(f"  min clearance: flight {row['flight_min_clear']:.2f} m, sim mean {row['sim_min_clear'][0]:.2f} (min "
-              f"{row['sim_min_clear'][1]:.2f}); lam: flight {row['flight_lam']:.2f}, sim {row['sim_lam']:.2f}; intervention: "
-              f"flight {row['flight_intervene']:.2f}, sim {row['sim_intervene']:.2f}; switches: flight {row['flight_switches']}, "
-              f"sim {row['sim_switches']:.0f}; y max: flight {row['flight_y_max']:.2f}, sim {row['sim_y_max']:.2f} m")
+        print(f"  min clearance: flight {_f(row['flight_min_clear'])} m, sim mean {row['sim_min_clear'][0]:.2f} (min "
+              f"{row['sim_min_clear'][1]:.2f}); lam: flight {_f(row['flight_lam'])}, sim {row['sim_lam']:.2f}; intervention: "
+              f"flight {_f(row['flight_intervene'])}, sim {row['sim_intervene']:.2f}; switches: flight {row['flight_switches']}, "
+              f"sim {row['sim_switches']:.0f}; y max: flight {_f(row['flight_y_max'])}, sim {row['sim_y_max']:.2f} m")
     (out / "compare.json").write_text(json.dumps({"episodes": a.episodes, "seed": a.seed, "rows": table}, indent=2, default=float) + "\n")
 
     import matplotlib
@@ -171,9 +180,12 @@ def main(argv=None):
         ax.plot([0.0], [0.0], marker="o", color=INK, ms=4, zorder=6)
         row = table[i]
         sg = row["sim_goal_s"]
-        ax.set_title(f"{row['course']}, {row['nominal']}: flight {row['flight_goal_s']:.1f} s to the goal circle, min clearance "
-                     f"{row['flight_min_clear']:.2f} m, lam {row['flight_lam']:.2f}\n"
-                     f"simulation ({a.episodes} episodes): {sg[0]:.1f} s ({sg[1]:.1f}..{sg[2]:.1f}), min clearance "
+        fam = f["summary"]["runtime"].get("backup_family") or "flown"
+        goal_txt = (f"flight {row['flight_goal_s']:.1f} s to the goal circle" if row["flight_goal_s"] is not None
+                    else f"flight: {row['outcome'].split(',')[0]}")
+        ax.set_title(f"{row['course']}, {row['nominal']}, {fam}: {goal_txt}, min clearance "
+                     f"{_f(row['flight_min_clear'])} m, lam {_f(row['flight_lam'])}\n"
+                     f"simulation ({a.episodes} episodes): {_sim_goal(sg, '.1f')}, min clearance "
                      f"{row['sim_min_clear'][1]:.2f} m, lam {row['sim_lam']:.2f}", loc="left", color=INK)
         ax.set_xlim(*xr); ax.set_ylim(*yr); ax.set_aspect("equal")
         ax.grid(color=GRID, lw=0.6)

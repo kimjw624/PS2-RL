@@ -68,6 +68,12 @@ then `docker_batch/RUNBOOK_cyl_online.md` (what to run on the Pi and in which or
 No contact. Estimated Pi decision time (worst ×1.5): flown 6.8 ms, family about 7.5–8 ms; whole step on 11/21 was
 10.3–11.8 ms median, 16.3 max, so about +1–2 ms.
 
+**Laptop SITL (Gazebo x500, 2026-12-11), straight nominal:** one cylinder: flown 13.5 s, family 9.45 / 9.29 s (sim
+12.7 / 9.2 s); two cylinders: flown never left the start (held 99 %, time-out at 45 s), family 17.8 s round the right
+side, below the second cylinder (y −2.2 m), where the simulation went round the left: the first cylinder is on the
+straight line to the goal, so either side can happen. Keep y −2.8..+1.6 m clear for that flight. Every control step on
+time (decision ≤ 6.4 ms, step ≤ 14 ms).
+
 ## How estimates were made (so they can be redone)
 
 - Simulation: `ps2rl.online.sim.run_episodes`, `PlantConfig()` defaults (0–2 step delay, rate lag 0.03–0.08 s,

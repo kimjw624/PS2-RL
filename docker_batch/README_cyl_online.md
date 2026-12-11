@@ -575,15 +575,29 @@ Simulation, straight nominal, 40 ms, realistic plant without wind (20 episodes p
 | S1 | 100 % / 13.4 s | 100 % / 8.1 s | 0.19 m (0.38) |
 | random | 56 % / 20.7 s (44 % time out) | 100 % / 16.2 s | 0.18 m (0.30) |
 
-No contact anywhere. On the two-cylinder course every family episode swings left of both cylinders (up to y +0.9 m)
-and back to the goal at y -1.0 (`results/cyl_online/family/family_trajectories.png`); 100 more episodes with start
+No contact anywhere. On the two-cylinder course every simulated family episode swings left of both cylinders (up to
+y +0.9 m) and back to the goal at y -1.0 (`results/cyl_online/family/family_trajectories.png`). The first cylinder
+sits on the straight line to the goal, so the side is a near tie: in the laptop SITL (below) and two bridge tests the
+vehicle went right instead, below the second cylinder (down to y -2.2 m). 100 more episodes with start
 offsets of +-0.3 m: all reach the goal, median 12.2 s, max 22.3 s. Escape 0.5 m/s: more clearance (0.24 m), 2-5 s
 slower in simulation, and in one bridge run (stand-in PX4) a 20 s hold in front of the first cylinder (goal at 36.8 s
 against 16.3 s at 1.0 m/s), so 1.0 m/s is kept; 0.75 m/s lies between (25.6 s in that test).
 
 Estimated Pi decision time (worst case x1.5): flown 6.8 ms, family 7.5 ms (lambda 1, 0) / 9.0 ms (1, 0.5, 0); +-60 deg
 escape variants 14.9 / 19.9 ms (over the 12 ms budget); the escape speed changes it little.
-Recommended: `strike` with the defaults (escape 1.0 m/s) and `blends: 2`. `margin: 0.27` keeps 0.1 m beyond the Tarot 650's 0.52 m
+Recommended: `strike` with the defaults (escape 1.0 m/s) and `blends: 2`.
+
+Laptop SITL (Gazebo x500, PX4 v1.16, x500 YAML, 40 ms, process + `io: poll`; 2026-12-11), straight nominal, against
+the simulation of the same course (`scripts/compare_cyl_flight_sim.py`, 20 episodes):
+
+| course | filter | flight | simulation |
+|---|---|---|---|
+| O3-Tarot | flown | goal 13.5 s, clearance 0.42 m, 50 switches | 12.7 s (12.2-13.4), 0.41 m |
+| O3-Tarot | family | goal 9.45 s / 9.29 s (two flights), clearance 0.20 / 0.18 m, 10 switches | 9.2 s (8.6-9.8), 0.21 m |
+| 11/21 two cylinders | flown | time-out after 45 s at the start (held 99 %) | 85 % time-outs |
+| 11/21 two cylinders | family | goal 17.8 s, clearance 0.19 m, round the right (y -2.2 m) | 15.3 s, round the left |
+
+Decision median 1.6-2.8 ms, max 6.4 ms; whole step max 9-14 ms against 40 ms; every step on time. `margin: 0.27` keeps 0.1 m beyond the Tarot 650's 0.52 m
 (fixed courses 100 %, random 74 %); the cylinders are virtual, so 0.1 is kept. Run
 `scripts/pi_compute_bench/family_bench.sh` on the Pi before flying the family.
 
