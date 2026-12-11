@@ -45,6 +45,8 @@ CYL_CSV_COLUMNS = (
      "wx_meas", "wy_meas", "wz_meas", "a_meas", "thrust_norm", "saturated", "lam", "mode", "n_cert", "rollout_steps",
      "clearance", "known", "in_base", "dhat_x", "dhat_y", "dhat_z", "decide_ms", "latency_ms"]
 )
+FAMILY_CSV_COLUMNS = ["variant", "sigma", "brake_end"]    # appended with backup_family strike: the plan's variant (index
+                                                          # into describe()["variants"]), its reflex weight, braking end
 
 
 @dataclass
@@ -69,6 +71,7 @@ class CylOnlineFlight(LandingFlight):
         super().__init__(runtime, replace(cfg, log_dir=""), logger=logger, thrust_map=thrust_map)
         self.cfg = cfg
         self.rt: CylOnlineRuntime = runtime
+        self._family = getattr(runtime.cfg, "backup_family", "flown") != "flown"
         self._hold_time = float(cfg.recover_time)
         self._t_obs: float | None = None
         self._rec.update({k: [] for k in ("t", "x", "u", "u_nom", "omega", "tilt", "clear", "mode", "steps", "decide",
@@ -77,7 +80,7 @@ class CylOnlineFlight(LandingFlight):
             Path(cfg.log_dir).mkdir(parents=True, exist_ok=True)
             self._csv_file = open(Path(cfg.log_dir) / "flight.csv", "w", newline="", encoding="utf-8")
             self._csv = csv.writer(self._csv_file)
-            self._csv.writerow(CYL_CSV_COLUMNS)
+            self._csv.writerow(CYL_CSV_COLUMNS + (FAMILY_CSV_COLUMNS if self._family else []))
         self._info(f"cyl-online flight: {runtime.label}")
         self._info(f"hand-over {runtime.cfg.flight_height:g} m above the take-off point, goal "
                    f"{np.round(runtime.goal[0:2], 2).tolist()} m (x east, y north); end inside {runtime.cfg.goal_radius:g} m of "
@@ -249,6 +252,7 @@ class CylOnlineFlight(LandingFlight):
         row = [f"{now - self._t_first:.4f}", (phase or self.phase).name, "" if t is None else f"{t:.4f}"] + [f"{v:.6f}" for v in x]
         if out is None:
             row += [""] * (len(CYL_CSV_COLUMNS) - len(row) - 5) + [f"{v:.6f}" for v in self.rt.d_hat] + ["", ""]
+            row += [""] * (len(FAMILY_CSV_COLUMNS) if self._family else 0)
         else:
             i = out.info
             om = [float("nan")] * 3 if omega_meas is None else list(np.asarray(omega_meas, dtype=np.float64))
@@ -258,6 +262,8 @@ class CylOnlineFlight(LandingFlight):
             row += [f"{thrust[0]:.6f}", int(bool(thrust[1])), f"{out.safeguard_lambda:.3f}", i["mode"], i["n_cert"], i["steps"],
                     f"{i['clearance']:.6f}", i["known"], int(out.in_base_set)]
             row += [f"{v:.6f}" for v in i["d_hat"]] + [f"{i['decide_ms']:.3f}", f"{out.latency_s * 1e3:.3f}"]
+            if self._family:
+                row += [i.get("variant", ""), f"{i.get('sigma', float('nan')):.3f}", int(bool(i.get("brake_end", False)))]
         self._csv.writerow(row)
 
     def close(self) -> None:
@@ -308,4 +314,4 @@ class CylOnlineFlight(LandingFlight):
             self._info(f"flight complete ({summary['outcome']})")
 
 
-__all__ = ["CYL_CSV_COLUMNS", "CylFlightConfig", "CylOnlineFlight", "Phase"]
+__all__ = ["CYL_CSV_COLUMNS", "FAMILY_CSV_COLUMNS", "CylFlightConfig", "CylOnlineFlight", "Phase"]

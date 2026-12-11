@@ -155,6 +155,7 @@ def _consts(rt) -> dict:
             "start_state": rt.start_state, "hover_position": rt.hover_position, "target": rt.target, "goal": rt.goal,
             "obst": rt.obst, "label": rt.label, "backend": rt.backend + " (worker process)", "course_label": rt.course_label,
             "r_drone": rt.r_drone, "rho_xy": rt.rho_xy, "z_floor": rt.z_floor, "hold": rt.hold, "meta": rt.meta,
+            "variant_labels": rt.variant_labels,
             "filter_overrides": {}, "_describe": {**rt.describe(), "backend": rt.backend + " (worker process)"}}
 
 

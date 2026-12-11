@@ -63,6 +63,31 @@ class CylOnlineRuntimeConfig:
     process: bool = False                 # run this controller in its own process (make_runtime): no GIL shared with
                                           # the ROS node's threads
     worker_cpu: int = -1                  # process: pin it to this CPU core (-1: no pinning)
+    backup_family: str = "flown"          # flown: the learned backup alone (the filter flown on 11/21); strike: STRIKE's
+                                          # escape family (learned + reflex, hover LQR + reflex, escape variants;
+                                          # ps2rl.online.escape) with the braking end
+    margin: float = 0.1                   # clearance every rollout keeps beyond the drone radius (model 0.35 m) [m]; the
+                                          # Tarot 650 is about 0.52 m: 0.27 keeps 0.1 m beyond it (fewer goals reached)
+    escape: str = ""                      # strike: JSON overrides of EscapeConfig, e.g. '{"escape_variants": [[1.0, 60],
+                                          # [1.0, -60]]}' (speed m/s, angle deg from the line of sight)
+
+
+BACKUP_FAMILIES = ("flown", "strike")
+
+
+def escape_config(cfg: CylOnlineRuntimeConfig) -> dict | None:
+    """The filter's escape-family settings for cfg (None: the flown filter)."""
+    if cfg.backup_family not in BACKUP_FAMILIES:
+        raise ValueError(f"backup_family must be one of {BACKUP_FAMILIES}, got {cfg.backup_family!r}")
+    if cfg.backup_family == "flown":
+        if cfg.escape.strip():
+            raise ValueError("escape overrides need backup_family 'strike'")
+        return None
+    over = json.loads(cfg.escape) if cfg.escape.strip() else {}
+    if not isinstance(over, dict):
+        raise ValueError(f"escape must be a JSON object, got {cfg.escape!r}")
+    from ps2rl.online.escape import EscapeConfig
+    return EscapeConfig.from_dict(over).as_dict()
 
 
 def _resolve(path: str, base: Path | None) -> Path:
@@ -132,10 +157,13 @@ class CylOnlineRuntime:
         self.hold = int(round(float(cfg.control_period) / m.dt))
         if self.hold < 1 or abs(self.hold * m.dt - float(cfg.control_period)) > 1e-9:
             raise ValueError(f"control_period {cfg.control_period} must be a multiple of the model step {m.dt}")
+        esc = escape_config(cfg)
         self.fcfg = FilterConfig(lambdas=LAMBDA_SETS[int(cfg.blends)], backups=("learned",), horizon=float(cfg.horizon),
-                                 period=int(cfg.period), hold=self.hold, backend=cfg.backend)
+                                 period=int(cfg.period), hold=self.hold, backend=cfg.backend, escape=esc,
+                                 margin=float(cfg.margin))
         self.filter = OnlineFilter(m, self.actor, self.fcfg, self.nominal)
         self.backend = "numba" if self.filter.use_numba else "numpy"
+        self.variant_labels = list(self.filter.var.labels) if self.filter.esc is not None else ["learned"]
         # the flight logic's interface (shared with the landing / slow-track runtimes)
         self.dt = float(self.hold * m.dt)                       # the control period
         self.r_drone, self.rho_xy, self.z_floor = float(m.r_drone), float(m.rho_xy), float(m.z_floor)
@@ -150,7 +178,10 @@ class CylOnlineRuntime:
         self.label = (f"{self.course_label}; nominal {cfg.nominal}"
                       + (f" (search margin {cfg.search_margin:g} m)" if cfg.nominal == "planner" else "")
                       + f"; backup {backup.name} (width {self.actor.width if self.actor else '-'}), {cfg.blends} blends, "
-                        f"horizon {cfg.horizon:g} s, period {cfg.period}, control period {1e3 * self.dt:.0f} ms, {self.backend}")
+                        f"horizon {cfg.horizon:g} s, period {cfg.period}, control period {1e3 * self.dt:.0f} ms, {self.backend}"
+                      + (f"; backup family strike ({', '.join(self.variant_labels)}; escape {esc['escape_speed']:g} m/s)"
+                         if esc is not None else "; backup family flown")
+                      + (f"; margin {cfg.margin:g} m" if float(cfg.margin) != 0.1 else ""))
         self.reset()
         t0 = time.perf_counter()
         self._warm_up()
@@ -173,7 +204,8 @@ class CylOnlineRuntime:
         return {"label": self.label, "backend": self.backend, "course_label": self.course_label,
                 "cylinders_xyr": self.obst[:, 0:3].tolist(), "goal": self.goal.tolist(), "r_drone": self.r_drone,
                 "rho_xy": self.rho_xy, "z_floor": self.z_floor, "dt": self.dt, "hold": self.hold,
-                "filter": self.fcfg.as_dict(), "nominal_config": self.nominal.cfg.as_dict(), "backup_meta": self.meta}
+                "filter": self.fcfg.as_dict(), "nominal_config": self.nominal.cfg.as_dict(), "backup_meta": self.meta,
+                "backup_family": self.cfg.backup_family, "variants": self.variant_labels}
 
     def _info(self, msg: str) -> None:
         (self._log.info if self._log is not None else print)(msg)
@@ -189,13 +221,16 @@ class CylOnlineRuntime:
         self.goal_entered_t: float | None = None
 
     def _warm_up(self) -> None:
-        """One decision on the course from the start (compiles the numba kernel before the flight needs it)."""
+        """One decision and one command on the course from the start (compiles the numba kernels before the flight
+        needs them: with the escape family the command runs a kernel of its own)."""
         x = self.start_state[None].copy()
         f = OnlineFilter(self.m, self.actor, self.fcfg, self.nominal)
         obst = self.obst[None].copy()
         goal = self.goal[None]
         f.reset(x, obst, goal)
-        f.decide(x, obst, goal, self.nominal(x, goal, obst, None), None)
+        u_n = self.nominal(x, goal, obst, None)
+        f.decide(x, obst, goal, u_n, None)
+        f.command(x, u_n)
 
     # ------------------------------------------------------------------ disturbance observer
     def reset_observer(self, x: np.ndarray) -> None:
@@ -298,6 +333,10 @@ class CylOnlineRuntime:
                 "decide_ms": 1e3 * float(plan.stats["time"]) if decided else 0.0,
                 "clearance": clear, "known": int(self.known.sum()), "dist_goal": dist_goal,
                 "intervene": bool(np.abs(u - u_nom[0]).max() > 1e-6), "goal": self.goal.copy()}
+        if self.filter.esc is not None:                       # the family: which variant the plan uses, its reflex weight
+            info["variant"] = int(plan.k[0])
+            info["sigma"] = float(self.filter.last_sigma[0])
+            info["brake_end"] = bool(plan.stats["brake_end"][0]) if decided else False
         return ControlOutput(u=u, u_nominal=u_nom[0].copy(), slack=0.0, qp_used=True, safeguard_lambda=lam, h_cone=clear,
                              height=float(X[0, 2] - self.pad[2]), in_base_set=in_base,
                              latency_s=time.perf_counter() - t0, info=info)
@@ -315,4 +354,5 @@ def make_runtime(cfg: CylOnlineRuntimeConfig, *, ps2rl_path: str | None = None, 
     return CylOnlineRuntime(cfg, ps2rl_path=ps2rl_path, logger=logger)
 
 
-__all__ = ["CylOnlineRuntime", "CylOnlineRuntimeConfig", "LAMBDA_SETS", "NOMINALS", "course_layout", "make_runtime"]
+__all__ = ["BACKUP_FAMILIES", "CylOnlineRuntime", "CylOnlineRuntimeConfig", "LAMBDA_SETS", "NOMINALS", "course_layout",
+           "escape_config", "make_runtime"]

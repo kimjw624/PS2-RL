@@ -1,0 +1,4 @@
+config,worst_pi_est_ms,worst_pi_x1.5_ms
+"flown λ{1,0}",5.44,8.159
+"family 1.0 m/s λ{1,0}",6.944,10.416
+"family 0.5 m/s λ{1,0}",6.396,9.594

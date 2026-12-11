@@ -1,0 +1,5 @@
+course,config,n,success,contact,timeout,t_goal_mean_s,min_clear_m,held,none
+O3-Tarot,"strike 0v λ{1,0} margin 0.27",20,1.0,0.0,0.0,11.002,0.3562,0.0,0.0
+Two-cyl 11/21,"strike 0v λ{1,0} margin 0.27",20,1.0,0.0,0.0,18.175,0.3308,0.0,0.0001
+S1,"strike 0v λ{1,0} margin 0.27",20,1.0,0.0,0.0,9.515,0.3456,0.0,0.0
+Random,"strike 0v λ{1,0} margin 0.27",100,0.74,0.0,0.26,16.7905,0.3383,0.1412,0.0138

@@ -542,6 +542,51 @@ controller each had 15 % of an x86 core ("a Pi core"); with that limit the pushe
 * On a core 1.5 times slower again: 337 / 338 steps, 11.8 / 22.9 ms.
 * With time-sync jumps of +6 / +3 / +2.5 s, `receipt` flew to the goal; the old stamping lost offboard.
 
+## 6b. Behaviour-family backups (`backup_family: strike`, 2026-12-11)
+
+STRIKE's escape family (`ps2rl/cil/strike_guidance.py`, `strike_filter._make_guidance_filter`) on static cylinders,
+behind one switch. `flown` (default) is the filter flown on 11/21, unchanged; `strike` turns the family on. No
+training: the variants reuse the w128 backup and the hover LQR. How to fly it: `docker_batch/RUNBOOK_cyl_online.md`;
+handover: `docker_batch/HANDOVER_cyl_online_family.md`; results: `results/cyl_online/family/`.
+
+* **Variants:** learned + reflex, hover LQR + reflex (STRIKE's defaults); optional escape variants
+  (`escape_variants`, speed and angle from the line away from the cylinder) and the learned backup alone
+  (`learned_alone`). Candidates are every blend x every variant; the committed plan keeps its variant.
+* **Reflex:** margin h = clearance - s*delay - s^2/(2 a_evade) (s: approach speed; STRIKE's h_c with the chaser at
+  rest; delay 0.2 s, a_evade 2 m/s^2). Weight 0 above `trigger_off` 2.0 m, 1 below `trigger_on` 0.5 m. A velocity loop
+  away from the most critical cylinder at `escape_speed` **1.0 m/s** (tilt 25 deg), deflected by cylinders near the
+  hover point, climbing to at least 1 m above the floor. It is a target speed for the reflex's share of the command,
+  not an extra speed: the vehicle's peak speed stayed at the 1 m/s cruise (1.00-1.05 m/s) for every escape speed tried.
+* **Plan ends:** in the base set with the reflex off, or after the horizon where the vehicle can brake clear (the
+  braking segment and the hover room at the stop point clear of every cylinder, h >= 0.2 m for a new plan, >= 0 for
+  the committed one). Like STRIKE's, the braking end is not an invariant set.
+* **Code:** `ps2rl/online/escape.py` (config, numba kernels); `ps2rl/online/filter.py` (`FilterConfig.escape`);
+  `CylOnlineRuntimeConfig.backup_family` / `escape` (JSON overrides) / `margin`, and the same bridge parameters. With
+  `strike` the flight CSV gains `variant`, `sigma` (reflex weight), `brake_end`. The warm-up compiles both kernels.
+* **Checks:** `scripts/check_cyl_escape.py` (numba vs an independent numpy reference, 0 mismatches); the flown filter
+  still reproduces the 11/21 onboard decisions (logs 37, 39) and `results/cyl_online/control_period/final_40ms`.
+
+Simulation, straight nominal, 40 ms, realistic plant without wind (20 episodes per course, 100 random scenes):
+
+| course | flown: success / mean time | family (escape 1.0 m/s): success / mean time | family min clearance (flown) |
+|---|---|---|---|
+| O3-Tarot (r 0.27) | 100 % / 12.7 s | 100 % / 9.2 s | 0.16 m (0.37) |
+| 11/21 two cylinders | 15 % / 35.3 s (85 % time out, held 79 %) | 100 % / 15.3 s | 0.16 m (0.45) |
+| S1 | 100 % / 13.4 s | 100 % / 8.1 s | 0.19 m (0.38) |
+| random | 56 % / 20.7 s (44 % time out) | 100 % / 16.2 s | 0.18 m (0.30) |
+
+No contact anywhere. On the two-cylinder course every family episode swings left of both cylinders (up to y +0.9 m)
+and back to the goal at y -1.0 (`results/cyl_online/family/family_trajectories.png`); 100 more episodes with start
+offsets of +-0.3 m: all reach the goal, median 12.2 s, max 22.3 s. Escape 0.5 m/s: more clearance (0.24 m), 2-5 s
+slower in simulation, and in one bridge run (stand-in PX4) a 20 s hold in front of the first cylinder (goal at 36.8 s
+against 16.3 s at 1.0 m/s), so 1.0 m/s is kept; 0.75 m/s lies between (25.6 s in that test).
+
+Estimated Pi decision time (worst case x1.5): flown 6.8 ms, family 7.5 ms (lambda 1, 0) / 9.0 ms (1, 0.5, 0); +-60 deg
+escape variants 14.9 / 19.9 ms (over the 12 ms budget); the escape speed changes it little.
+Recommended: `strike` with the defaults (escape 1.0 m/s) and `blends: 2`. `margin: 0.27` keeps 0.1 m beyond the Tarot 650's 0.52 m
+(fixed courses 100 %, random 74 %); the cylinders are virtual, so 0.1 is kept. Run
+`scripts/pi_compute_bench/family_bench.sh` on the Pi before flying the family.
+
 ## 7. Files
 
 | file | what |
@@ -553,6 +598,10 @@ controller each had 15 % of an x86 core ("a Pi core"); with that limit the pushe
 | `ps2rl/online/model.py` | numpy plant, hover LQR, sets, observation, actor, disturbance observer, export format |
 | `ps2rl/online/filter.py` | the filter (numpy / numba backends) |
 | `ps2rl/online/fast.py` | the compiled rollouts (numba) |
+| `ps2rl/online/escape.py` | STRIKE's escape family for `backup_family: strike` (section 6b) |
+| `scripts/check_cyl_escape.py` | the family's numba rollouts vs a numpy reference |
+| `scripts/pi_compute_bench/` | Pi decision-time benchmarks (`pi_compute_bench.sh`: lambda / backup grid; `family_bench.sh`: the family) |
+| `results/cyl_online/family/` | family simulations, escape speeds, trajectories, Pi estimates |
 | `ps2rl/online/nominal.py` | go-to-goal + heading search |
 | `ps2rl/online/sim.py` | scenes (defaults: the O3 / S1 demo layouts; `R03_COURSE`), sensing, realistic plant, batched closed loop |
 | `scripts/export_cyl_backup.py` | Phase-I run -> numpy export, checked against JAX |

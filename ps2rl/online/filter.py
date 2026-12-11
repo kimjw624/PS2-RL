@@ -27,6 +27,10 @@ for the rollout. Between decisions (period > 1) the vehicle applies the stored p
 (``command``), which is what the rollout simulated: the nominal is simulated with the goal and the known cylinders of the
 decision, so ``command`` must be given the nominal computed with those (``plan_nominal_inputs``).
 
+Backup family (``escape``, off by default): STRIKE's escape-reflex variants (``ps2rl.online.escape``) instead of
+``backups`` - each candidate is a blend lam with one variant, ties go to the earlier variant, and a reflex rollout may
+also end mid-escape where it can brake clear. ``escape`` None is the flown filter, unchanged.
+
 Compute per decision: (|lambdas| x |backups| + 1) rollouts of up to period + N steps, batched in numpy (the Python
 loop runs over steps, not candidates); ``early_exit`` stops once every rollout has reached the base set or failed.
 
@@ -63,6 +67,8 @@ class FilterConfig:
     hover_latch: bool = True
     early_exit: bool = True
     backend: str = "auto"         # "numpy" | "numba" (compiled rollouts, ps2rl.online.fast) | "auto" (numba if installed)
+    escape: dict | None = None    # STRIKE's backup family (ps2rl.online.escape.EscapeConfig fields; {} = its defaults);
+                                  # replaces ``backups``; None: the flown filter
 
     def __post_init__(self) -> None:
         lams = sorted({float(v) for v in self.lambdas} | {0.0}, reverse=True)
@@ -77,10 +83,22 @@ class FilterConfig:
             raise ValueError("period >= 1")
         if int(self.hold) < 1:
             raise ValueError("hold >= 1")
+        if self.escape is not None:
+            from ps2rl.online.escape import EscapeConfig
+            self.escape = EscapeConfig.from_dict(self.escape).as_dict()
+            if int(self.period) != 1:
+                raise ValueError("the escape family needs period 1")
+
+    @property
+    def n_variants(self) -> int:
+        if self.escape is None:
+            return len(self.backups)
+        from ps2rl.online.escape import EscapeConfig
+        return len(EscapeConfig.from_dict(self.escape).variants())
 
     @property
     def n_candidates(self) -> int:
-        return len(self.lambdas) * len(self.backups)
+        return len(self.lambdas) * self.n_variants
 
     def as_dict(self) -> dict:
         d = asdict(self)
@@ -105,16 +123,29 @@ class Plan:
 
 class OnlineFilter:
     def __init__(self, m: CylModel, actor: Actor | None, cfg: FilterConfig, nominal: Callable | None = None) -> None:
-        if "learned" in cfg.backups and actor is None:
+        if cfg.escape is None and "learned" in cfg.backups and actor is None:
             raise ValueError("backup 'learned' needs an actor (an exported Phase-I run)")
         if cfg.period > 1 and nominal is None:
             raise ValueError("period > 1: the filter simulates the nominal, pass it")
         self.m, self.actor, self.cfg, self.nominal = m, actor, cfg, nominal
         self.N = int(round(cfg.horizon / m.dt))
-        lam_c = np.repeat(np.asarray(cfg.lambdas), len(cfg.backups))           # lam-major, backups in order
-        k_c = np.tile(np.arange(len(cfg.backups)), len(cfg.lambdas))
+        self.esc = self.var = None
+        if cfg.escape is not None:                                  # STRIKE's family (ps2rl.online.escape)
+            from ps2rl.online.escape import EscapeConfig, VariantTable, reflex_constants
+            from ps2rl.online.fast import HAVE_NUMBA as _hn
+            if not _hn:
+                raise ValueError("the escape family needs numba")
+            self.esc = EscapeConfig.from_dict(cfg.escape)
+            self.var = VariantTable(self.esc)
+            if self.var.learned.any() and actor is None:
+                raise ValueError("the escape family's learned variants need an actor (an exported Phase-I run)")
+            self._esc_k = reflex_constants(m, self.esc)
+        nv = cfg.n_variants
+        lam_c = np.repeat(np.asarray(cfg.lambdas), nv)                         # lam-major, backups / variants in order
+        k_c = np.tile(np.arange(nv), len(cfg.lambdas))
         self.cand_lam, self.cand_k = lam_c, k_c
-        self.learned_k = np.asarray([b == "learned" for b in cfg.backups])
+        self.learned_k = self.var.learned.copy() if self.var is not None else \
+            np.asarray([b == "learned" for b in cfg.backups])
         self.switch_extra = cfg.margin + cfg.fresh_margin           # where every backup hands over to the hover LQR
         self._force_actor = False                                   # timing only (see _rollouts_numpy)
         self.committed = None
@@ -123,7 +154,7 @@ class OnlineFilter:
             raise ValueError(f"backend must be numpy, numba or auto, got {cfg.backend!r}")
         if cfg.backend == "numba" and not HAVE_NUMBA:
             raise ValueError("backend 'numba' needs numba (pip install numba)")
-        self.use_numba = cfg.backend == "numba" or (cfg.backend == "auto" and HAVE_NUMBA)
+        self.use_numba = cfg.backend == "numba" or (cfg.backend == "auto" and HAVE_NUMBA) or self.esc is not None
         f = lambda a: np.ascontiguousarray(a, dtype=np.float64)
         self._k = (m.dt, m.gravity, f(m.low), f(m.high), m.z_floor, m.r_drone, m.c_B, m.rho_xy, m.z_ext, f(m.S),
                    f(m.DT), f(m.KtT), *actor_arrays(actor, m.obs_dim), m.backup_action == "residual_lqr")
@@ -153,6 +184,23 @@ class OnlineFilter:
                 u[idx] = self.actor(x[idx], view[idx], r[idx], d[idx])
         return u
 
+    def family_action(self, x: np.ndarray, view: np.ndarray, obst: np.ndarray, k: np.ndarray, d: np.ndarray) -> np.ndarray:
+        """The family's backup command of variant k (per row) at x: as in the rollouts (hover LQR inside the switch base
+        set, else the learned backup or the hover LQR, blended with the variant's reflex)."""
+        from ps2rl.online.escape import backup_command_rows
+        m, kk, v = self.m, self._k, self.var
+        f = lambda a: np.ascontiguousarray(a, dtype=np.float64)
+        sw = margins(m, x, obst, self.switch_extra, d)[1] >= 0.0
+        out = np.zeros((x.shape[0], 4)); sig = np.zeros(x.shape[0])
+        (dt, g, lo, hi, z_floor, r_d, c_B, rho_xy, z_ext, S, DT, KtT, W0, B0, W1, B1, W2, B2, relu, mid, half,
+         residual_lqr) = kk
+        backup_command_rows(f(x), f(view), f(obst), f(d), np.ascontiguousarray(k, dtype=np.int64), np.asarray(sw, bool),
+                            g, z_floor, KtT, lo, hi, W0, B0, W1, B1, W2, B2, relu, mid, half, residual_lqr,
+                            S, DT, c_B, z_ext, rho_xy, r_d, v.learned, v.reflex, v.speed, v.ca, v.sa, v.t_off, v.t_on,
+                            *self._esc_k, out, sig)
+        self.last_sigma = sig
+        return out
+
     # ------------------------------------------------------------------ decision
     def decide(self, x: np.ndarray, obst: np.ndarray, goal: np.ndarray, u_nom: np.ndarray | None = None,
                d: np.ndarray | None = None) -> Plan:
@@ -168,7 +216,7 @@ class OnlineFilter:
             pad = np.zeros((E, M - com["obst"].shape[1], 4))
             com["obst"] = np.concatenate([com["obst"], pad], axis=1)
         fresh_view = local_view(m, x, obst, cfg.obstacle_range)
-        C = cfg.n_candidates
+        C = len(self.cand_lam)
         R = C + 1                                          # + the committed continuation (lam 0)
         lam = np.concatenate([self.cand_lam, [0.0]])
         rows_k = np.concatenate([np.broadcast_to(self.cand_k, (E, C)), com["k"][:, None]], axis=1)       # (E, R)
@@ -184,7 +232,11 @@ class OnlineFilter:
         X = np.repeat(x, R, axis=0)
         fail = np.zeros(E * R, bool)
         steps = 0
-        if self.use_numba:
+        brake = None
+        if self.esc is not None:
+            hit, fail, used, X_P, b_P, steps, brake = self._rollouts_family(X, N, lam_r, u_nom, R, rows_k.reshape(-1),
+                                                                            views, obs_r, d_r, extra, C, E)
+        elif self.use_numba:
             hit, fail, used, X_P, b_P, steps = self._rollouts_numba(X, P, N, lam_r, u_nom, R, learned, views, obs_r, d_r,
                                                                      extra, goal_r)
         else:
@@ -210,8 +262,34 @@ class OnlineFilter:
             clear = surface_distance(a0[:, 0:2], obst).min(axis=1, initial=ABSENT) - m.rho_xy - m.r_drone - cfg.margin
             ok_h &= (clear >= 0.0) & (a0[:, 2] - m.z_ext - m.z_floor >= 0.0)
             Xh_P = Xh
-        return self._choose(x, obst, goal, d, E, R, C, P, lam, rows_k, fresh_view, cert, ok_f, i_f, ok_c, latched, ok_h,
+        plan = self._choose(x, obst, goal, d, E, R, C, P, lam, rows_k, fresh_view, cert, ok_f, i_f, ok_c, latched, ok_h,
                             Xh_P, X_P, b_P, used, steps, t0)
+        if brake is not None:                              # family: which certificates are braking ends
+            br = (brake & (hit & ~fail)).reshape(E, R)
+            row = np.where(ok_f, i_f, C)
+            plan.stats["brake_end"] = br[np.arange(E), row] & (ok_f | (~latched & ok_c))
+            plan.stats["n_brake"] = br[:, :C].sum(axis=1)
+        return plan
+
+    def _rollouts_family(self, X, N, lam_r, u_nom, R, rows_k, views, obs_r, d_r, extra, C, E):
+        from ps2rl.online.escape import kernel_family
+        if u_nom is None:
+            raise ValueError("the escape family needs u_nom (period 1)")
+        m, k, v = self.m, self._k, self.var
+        n = X.shape[0]
+        X_P = np.empty((n, 10)); b_P = np.empty(n)
+        hit = np.zeros(n, bool); fail = np.zeros(n, bool); used = np.zeros(n, np.int64); brake = np.zeros(n, bool)
+        H = int(self.cfg.hold)
+        h_min = np.tile(np.concatenate([np.full(C, self.esc.fresh_margin_h), [0.0]]), E)
+        un = np.repeat(u_nom, R, axis=0)
+        tk = time.perf_counter()
+        kernel_family(np.ascontiguousarray(X), not self.cfg.early_exit, np.ascontiguousarray(lam_r, dtype=float), un,
+                      np.ascontiguousarray(rows_k, dtype=np.int64), np.ascontiguousarray(views),
+                      np.ascontiguousarray(obs_r), np.ascontiguousarray(d_r), extra, h_min, self.switch_extra, N,
+                      *k, v.learned, v.reflex, v.speed, v.ca, v.sa, v.t_off, v.t_on, *self._esc_k,
+                      bool(self.esc.brake_terminal), X_P, b_P, hit, fail, used, brake, H)
+        self.kernel_s = time.perf_counter() - tk                     # the rollouts alone (the Pi cost model's kernel term)
+        return hit, fail, used, X_P, b_P, H + int(used.max(initial=0)), brake
 
     def _window_numpy(self, X, P, lam_r, u_nom, R, learned, views, obs_r, d_r, extra, goal_r):
         """The candidates' window: P commands of the blend, each held for hold model steps (rows: the candidates, last per
@@ -325,8 +403,11 @@ class OnlineFilter:
         """The plan's command at the state x (every control step): lam u_nom + (1 - lam) backup, or the held hover
         (with the decision's push estimate, as simulated)."""
         m, p = self.m, self.plan
-        learned = self.learned_k[p.k]
-        ub = self.backup_action(x, p.view, p.obst, learned, p.d)
+        if self.esc is not None:
+            ub = self.family_action(x, p.view, p.obst, p.k, p.d)
+        else:
+            learned = self.learned_k[p.k]
+            ub = self.backup_action(x, p.view, p.obst, learned, p.d)
         u = np.clip(p.lam[:, None] * u_nom + (1.0 - p.lam[:, None]) * ub, m.low, m.high)
         if p.held.any():
             u = np.where(p.held[:, None], held_action(m, x, p.a0, p.d), u)
