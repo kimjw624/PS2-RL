@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import numpy as np  # noqa: E402
 
 from ps2rl.online.filter import FilterConfig, OnlineFilter  # noqa: E402
+from ps2rl.deploy.cyl_online_runtime import CylOnlineRuntimeConfig, escape_config  # noqa: E402
 from ps2rl.online.model import load_backup  # noqa: E402
 from ps2rl.online.nominal import Nominal, NominalConfig  # noqa: E402
 from ps2rl.online.sim import Episodes, PlantConfig, SceneConfig, run_episodes  # noqa: E402
@@ -73,8 +74,10 @@ def simulate(flight: dict, episodes: int, seed: int) -> dict:
     nom = Nominal(m, NominalConfig(**ncfg) if ncfg else NominalConfig(cruise=float(rt["cruise"]), margin=float(rt["search_margin"]),
                                                                       search=nominal == "planner"))
     hold = int(rt.get("hold") or round(float(rt.get("control_period", m.dt)) / m.dt))    # records before 2026-11-20 15:00: 1
+    esc = escape_config(CylOnlineRuntimeConfig(backup_family=rt.get("backup_family") or "flown",
+                                               escape=rt.get("escape") or ""))    # records before 2026-12-11: flown
     fc = FilterConfig(lambdas=LAMBDA_SETS[int(rt["blends"])], backups=("learned",), horizon=float(rt["horizon"]),
-                      period=int(rt["period"]), hold=hold)
+                      period=int(rt["period"]), hold=hold, escape=esc, margin=float(rt.get("margin", 0.1)))
     res = run_episodes(m, eps, sc, PlantConfig(), nom, OnlineFilter(m, actor, fc, nom), seed=seed, log=True,
                        observer_gain=float(rt.get("observer_gain", 2.0)), hold=hold)
     L = res["log"]
