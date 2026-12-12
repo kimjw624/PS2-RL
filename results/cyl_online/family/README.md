@@ -23,6 +23,13 @@ two-cylinder = (1.5, −0.3, 0.3) + (3.0, −1.0, 0.3), goal (4.6, −1.0); S1 =
 | `smooth_round2.csv` | rounds 2 and 3 (4 courses incl. 100 random scenes): deviation + angled escapes refined (angles 45–90°, no hover-LQR variant, ramp 0 / 0.10 / 0.15 / 0.20 / 0.25 / 0.5, escape 0.7 m/s at the sides, gain 2, three blends, without keep-variant); adds speed CV |
 | `smooth_pi_timing.csv` | sandbox decide() times (worst and typical) of the flown filter, the ramp-only family and the final family, with Pi estimates scaled to the flown filter's 6.8 ms |
 | `bridge_two_cyl_dev90.png` | the real bridge with the stand-in PX4, two cylinders: ramp 0.25 vs the final family (path, speed, blend) |
+| `pulse_screen.csv` | 12/12 evening, why the 2-blend final pulses (two cylinders, then O3 / S1): finer blend grids, more escape angles, σ triggers, faster side escapes, slow ramps (0.05–0.02), the escape latch, and two options tried and then removed from the code (`rise` = extra clearance before the blend may rise; `cont` = continuity weight in the deviation); `ref planner nominal + F` = the planner nominal (no cuts). Metrics: dips (λ falls ≥ 0.5 → < 0.5) per second, λ total variation per second, wobble (acceleration minus its 1 s average), creep, speed CV |
+| `pulse_round3.csv` | the best of those on 4 courses incl. 100 random scenes (the clearance-raise option stalled in one narrow gap: removed) |
+| `pulse_swing.csv` | slow ramp / latch vs the final: path length / straight line, share of time moving away from the goal, slow speed swings (a slow ramp turns pulsing into 2 s sideways runs) |
+| `pulse_fade.csv`, `pulse_fade_courses.csv` | the blend fade (`blend_h_on` / `blend_h_off`): fade bands and blend grids on two cylinders; 5 blends + fade 0–1 m vs the 2-blend final on 4 courses (cruise 0.5) |
+| `bridge_fade_vs_final.csv`, `bridge_two_cyl_fade.png` | the real bridge, two cylinders: the 2-blend final vs 5 blends + fade (cruise 0.5) |
+| `fade_fewer_candidates.csv` | the fade with fewer candidates for the Pi (blends 5 / 3 / 2 × variants 3 / 1) at cruise 0.5 / 0.75 / 1.0 vs the 2-blend final, 4 courses: time, clearance, tilt, cuts, λ changes per second, acceleration RMS, speed spread, path ratio, share moving away from the goal |
+| `bridge_two_cyl_fade3x3.png` | the real bridge (Tarot family YAML), two cylinders: the 2-blend final; fade 3 blends × 3 variants at cruise 0.5 and 1.0 (1.0 = the final); fade 5 × 3 at 1.0 (drawn with `scripts/plot_cyl_runs.py`) |
 
 Pi estimates = 15.7 × this machine's Python time + 10.0 × its rollout-kernel time (calibrated on the 11/21 flights),
 ×1.5 for jitter; the Pi itself measures with `scripts/pi_compute_bench/family_bench.sh`.
@@ -36,3 +43,14 @@ Final Tarot family (2026-12-12, `cyl_online_tarot650_family.yaml`, flown in the 
 0.5 m/s, gain 3, tilt limit 8°, a_evade 1.0, STRIKE's deviation selection with escape variants at ±90°, no hover-LQR
 variant, the committed variant kept, ramp 0.15: 100 % on all four courses, two cylinders 21.8 s (max 24.2), tilt
 ≤ 7.2°, clearance 0.28–0.30 m (README §6b).
+
+**The final (2026-12-12 evening, `cyl_online_tarot650_family.yaml`): the blend fade, 3 blends, cruise 1.0 m/s.** The
+2-blend final above pulsed: the straight nominal aims into the cylinder, so each time λ returns to 1 it is cut again at
+the certificate's edge (1.80 blend changes per second on two cylinders). The fade (`blend_h_on` 0, `blend_h_off` 1.0,
+not in STRIKE) caps the blend at h / 1 m, h = STRIKE's margin, so the backup's share grows smoothly as a cylinder
+nears; it only restricts the choice among certified candidates. With 3 blends × the 3 variants (9 candidates; 5 blends
+= 15 was estimated too heavy for the Pi) at cruise 1.0 (simulation, `fade_fewer_candidates.csv`): 100 % on all four
+courses; two cylinders 17.3 s (max 18.4), 1.24 changes/s, tilt ≤ 7.3°, clearance 0.44 m; O3 11.1 s, S1 10.5 s, random
+18.9 s (max 26.6). Bridge: 16.94 s, tilt 6.6°, clearance 0.47 m. At cruise 0.5 the same filter is smoother still
+(0.50 changes/s, tilt 2.7°, 24.0 s). Fallbacks if the Pi check fails: the 2-blend final, then ramp only (runbook D).
+

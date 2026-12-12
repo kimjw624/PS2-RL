@@ -1,18 +1,20 @@
 # Runbook: obstacle-only online filter on the Tarot 650 (repeat flights, then the final STRIKE family)
 
-Updated 2026-12-12 for the next hardware day. Branches: PS2-RL `feat/strike-online-family`, dual_stage_rl
+Updated 2026-12-12 (evening: three family tiers, the Pi check picks the one with the most candidates that passes) for the next hardware day. Branches: PS2-RL `feat/strike-online-family`, dual_stage_rl
 `feat/cyl-online-family`. Machines: the Raspberry Pi 4B on the Tarot 650 (`~/PS2-RL`, `~/dual_stage_rl`,
 `~/ros2_px4_ws`, records in `~/ps2rl_flights/cyl_online_650`), Pixhawk 6C with PX4 v1.17.
 
 Flight-day plan (user, 2026-12-12):
 
 1. **A** update the Pi.
-2. **B** measure on the Pi whether the final family fits the 40 ms control period (no vehicle needed). This decides
-   whether D is flown.
+2. **B** measure on the Pi which family tier fits the 40 ms control period (no vehicle needed): one command times the
+   three tiers and picks the one with the most candidates that passes. This decides whether, and which, D is flown.
 3. **C** repeat the two 11/21 flights exactly as flown then: the single-cylinder case and the two-cylinder layout with
    the planner nominal + filter (the original flown filter, `cyl_online_tarot650.yaml`, unchanged).
-4. **D** only if B passed: one flight of the final family on the two-cylinder layout (the version flown in the laptop
-   SITL on 12/12).
+4. **D** only if a tier passed B: one flight of the chosen tier on the two-cylinder layout. Tiers (all flown in the
+   laptop SITL on 12/12): **most** = 5 blends × 3 variants with the blend fade, cruise 1.0 (15.58 s); **middle** = 3
+   blends × 3 with the fade, cruise 1.0 (17.49 s); **least** = 2 blends × 3 with ramp 0.15, cruise 0.5 (22.06 s; the
+   12/12 afternoon final, pulses along the cylinders).
 
 ## A. Update the Pi (and the laptop)
 
@@ -49,69 +51,67 @@ numba==0.60.0`, which keeps numpy 1.26), or rebuild the bridge from a shell whos
 `cyl_online_tarot650.yaml` holds exactly the settings flown on 11/21 (taken from the Pi's records: linear thrust
 map 0.731, gates 0.4 m / 0.4 m/s / 5°, settle 2 s, bridge CPU 2, worker CPU 3, `io: poll`, 40 ms, records in
 `~/ps2rl_flights/cyl_online_650`). With `backup_family` unset it flies the 11/21 filter, unchanged.
-`cyl_online_tarot650_family.yaml` is the same plus the final family (section D).
+The family tiers are the same plus the family: `cyl_online_tarot650_family_most.yaml`,
+`cyl_online_tarot650_family.yaml` (middle) and `cyl_online_tarot650_family_least.yaml` (section D); the `ls` above
+must list all four YAMLs.
 
-## B. Does the final family fit the 40 ms control period? (on the Pi, no vehicle, nothing else running)
+## B. Which family tier fits the 40 ms control period? (on the Pi, no vehicle, nothing else running)
 
-Stop any bridge, Agent or PX4 SITL first (`pkill -f ps2rl_cyl_online; pkill -f MicroXRCEAgent`). About 15 min in all.
+User, 12/12: "test the three policies' computation times on the Raspberry Pi, then use the one that passes and has the
+most variants." The tiers, in the order they are preferred (candidates = blends × the 3 escape variants; all with the
+gentle reflex, deviation selection and the ±90° escapes):
 
-**B1. Correct code (about 2 min).**
+| tier | YAML | blends | candidates | selection | cruise | laptop SITL (two cylinders) | Pi estimate, worst case |
+|---|---|---|---|---|---|---|---|
+| most | `cyl_online_tarot650_family_most.yaml` | 5 | 15 | blend fade 0–1 m | 1.0 m/s | 15.58 s, 5 cuts, tilt 5.0° | ~23 ms |
+| middle | `cyl_online_tarot650_family.yaml` | 3 | 9 | blend fade 0–1 m | 1.0 m/s | 17.49 s, 6 cuts, tilt 6.6° | ~16 ms |
+| least | `cyl_online_tarot650_family_least.yaml` | 2 | 6 | ramp 0.15, no fade | 0.5 m/s | 22.06 s, ~20 cuts (pulses) | ~13 ms |
 
-```bash
-cd ~/PS2-RL
-python3 scripts/check_cyl_escape.py --states 100
-python3 scripts/check_cyl_smoothing.py
-```
+(Estimates by the rule fitted to the 11/21 onboard decisions: worst case ≈ 3 ms + 0.77 ms per rollout, × 1.5. The
+measurement below decides.)
 
-Pass: every line ends in `mismatches 0`.
-
-**B2. Decision time, offline (5–10 min; also fills the numba cache the flight uses).**
-
-```bash
-bash ~/PS2-RL/scripts/pi_compute_bench/family_bench.sh
-```
-
-It replays the 11/21 flight states through three filters on the worker's core (CPU 3) and prints one line each, then
-a `.tar.gz` to send back:
-
-| line | what | pass |
-|---|---|---|
-| `flown l2` | the 11/21 filter (reference; onboard 11/21: median 2.9–4.0 ms, max 7.3 ms) | — |
-| `family ramp 0.25` | fallback: gentle family, ramp only (2 variants) | worst p99 ≤ 20 ms, max ≤ 30 ms |
-| `family final` | **the final family** (deviation, ±90° escapes, ramp 0.15; 3 variants) | **worst p99 ≤ 20 ms, max ≤ 30 ms** |
-
-Each family line ends in `PASS` or `FAIL`. Expected from the sandbox, scaled to the Pi by the 11/21 calibration:
-final about 10 ms median, 16 ms p99 (ramp-only about 6 / 11 ms); the ratio final / flown on the sandbox was 1.5–2.
-
-**B3. The whole control step, through the real bridge against a stand-in PX4 over real ROS 2 (about 1 min).**
-This is the test of the 40 ms period: it runs the bridge exactly as in flight (worker on CPU 3, bridge on CPU 2) on
-the D course.
+Stop any bridge, Agent or PX4 SITL first (`pkill -f ps2rl_cyl_online; pkill -f MicroXRCEAgent`). One command, about
+20–30 min (it also fills the numba cache the flight uses):
 
 ```bash
-cd ~/dual_stage_rl/SITL_src/ps2rl_px4_bridge
-python3 tools/bench_fake.py --ps2rl_path ~/PS2-RL --config config/cyl_online_tarot650_family.yaml --fake_cpu 1 --timeout 200 --label pi_final -- 'obstacles:=1.5,-0.3,0.3;3.0,-1.0,0.3' goal:=4.6,-1.0
-python3 tools/bench_fake.py --ps2rl_path ~/PS2-RL --config config/cyl_online_tarot650.yaml --fake_cpu 1 --label pi_flown -- obstacles:=1.7,-0.1,0.27 goal:=3.7,0 nominal:=planner
+source /opt/ros/<distro>/setup.bash && source ~/ros2_px4_ws/install/setup.bash
+bash ~/PS2-RL/scripts/pi_compute_bench/choose_family.sh
 ```
 
-Each prints a short JSON report (also `/tmp/bench_fake/<label>/bench.json`). Pass for `pi_final`:
+It checks that each tier's YAML (in `~/dual_stage_rl` and as installed) holds the settings it times, then for every
+tier:
 
-- `outcome` "goal reached" (sandbox: 22.0 s);
-- `steps` at least 99 % of expected;
-- `compute`: **whole step max < 40 ms** and p95 ≤ 30 ms (11/21 onboard, flown filter: median 10.3–11.8 ms, max 16.3);
-- `px4_rate_gap_ms` p95 ≤ 50 ms, `px4_failsafe` false.
+- **B1, correct code** (once): `check_cyl_escape.py --states 100` and `check_cyl_smoothing.py`, every line
+  `mismatches 0`;
+- **B2, decision time** (`family_bench.py` on CPU 3, the 11/21 flight states, worst case = every rollout runs the whole
+  1 s): **p99 ≤ 20 ms and max ≤ 30 ms**;
+- **B3, the whole control step through the real bridge** against a stand-in PX4 over real ROS 2 (`tools/bench_fake.py`,
+  the tier's YAML, the two-cylinder layout of D, worker on CPU 3 and bridge on CPU 2 as in flight): goal reached, steps
+  ≥ 99 % of expected, **whole step max < 40 ms** and p95 ≤ 30 ms, PX4 command gap p95 ≤ 50 ms, no failsafe. (The 11/21
+  filter on the O3 course runs too, as a reference.)
 
-`pi_flown` is the reference for the same numbers with the 11/21 filter.
+It ends with a table and the decision, also in `~/cyl_family_choice_<time>/choice.txt`:
 
-**B4. Send back.**
+```
+tier    cand  B1    B2 worst p99 / max [ms]   B3 step p95 / max [ms], goal [s]   result
+most      15  PASS  ...
+middle     9  PASS  ...
+least      6  PASS  ...
 
-```bash
-tar czf ~/pi_compute_$(date +%Y%m%d_%H%M).tar.gz ~/cyl_family_bench_*.tar.gz /tmp/bench_fake/pi_final /tmp/bench_fake/pi_flown
+FLY tier "<tier>" (<n> candidates, <yaml>): the tier with the most candidates that passed B1-B3. Runbook D:
+CFGF=$(ros2 pkg prefix ps2rl_px4_bridge)/share/ps2rl_px4_bridge/config/<yaml>
+ros2 launch ps2rl_px4_bridge ps2rl_cyl_online.launch.py config:=$CFGF obstacles:="1.5,-0.3,0.3;3.0,-1.0,0.3" goal:=4.6,-1.0 label:=D1_S_650_family_<tier>
 ```
 
-**Decision.** Fly D only if B1, B2 (`family final` PASS) and B3 (`pi_final` passes) all pass. If the final family fails
-but `family ramp 0.25` passes, the ramp-only fallback is available (launch line in D), but it is slower and crawls
-along the first cylinder (laptop SITL 12/12: 30.65 s); whether to fly it is the user's call. If both fail, the family
-is not flown on this Pi as it stands; send the `.tar.gz` and the bench lines.
+**Decision.** Fly the tier it names (the one with the most candidates that passed all three), and only that one. If it
+prints `NO family tier passes`, the family is not flown on this Pi as it stands. Send back the archive it prints
+(`~/cyl_family_choice_<time>.tar.gz`) either way.
+
+By hand, if needed: `python3 scripts/check_cyl_escape.py --states 100` and `python3 scripts/check_cyl_smoothing.py`
+in `~/PS2-RL` (B1); `bash ~/PS2-RL/scripts/pi_compute_bench/family_bench.sh` (B2, all tiers; one line per tier ending
+in PASS or FAIL); for B3, in `~/dual_stage_rl/SITL_src/ps2rl_px4_bridge`, per tier:
+`python3 tools/bench_fake.py --ps2rl_path ~/PS2-RL --config config/<tier yaml> --fake_cpu 1 --timeout 200 --label pi_<tier> -- 'obstacles:=1.5,-0.3,0.3;3.0,-1.0,0.3' goal:=4.6,-1.0`
+(sandbox: most 15.9 s, middle 16.9 s, least 21–22 s).
 
 ## C. Repeat the 11/21 flights (the original flown filter, exactly as on 11/21)
 
@@ -146,33 +146,40 @@ ros2 launch ps2rl_px4_bridge ps2rl_cyl_online.launch.py config:=$CFG obstacles:=
 Each flight's log ends with the goal time, control steps, λ, modes and compute. The log's first lines must say
 `backup family flown` (the original filter).
 
-## D. The final STRIKE family (only if B passed)
+## D. The family tier chosen in B (only if one passed)
 
-Same terminals; the Agent keeps running. One flight, the two-cylinder layout with the straight nominal, using
-`cyl_online_tarot650_family.yaml`: the 11/21 settings plus STRIKE's behaviour family, cruise 0.5 m/s, a gentle escape
-reflex (0.5 m/s, attitude gain 3, tilt limit 8°), STRIKE's deviation selection with escape variants at ±90°, the
-committed variant kept, blend ramp 0.15; timeout 90 s; tilt abort 15°.
+Same terminals; the Agent keeps running. One flight, the two-cylinder layout with the straight nominal, using the YAML
+of the tier that `choose_family.sh` named (B). Every tier: the 11/21 settings plus STRIKE's behaviour family with a
+gentle escape reflex (0.5 m/s, attitude gain 3, tilt limit 8°), STRIKE's deviation selection with escape variants at
+±90° and the committed variant kept; timeout 90 s; tilt abort 15°. The tiers differ in blends, the blend fade (the blend
+at most h / 1 m, h = STRIKE's margin to the nearest cylinder) and cruise (table in B). The first cylinder sits on the
+straight line to the goal, so the vehicle may go round either side (the bridge tests and the laptop SITL went right,
+below the second cylinder, to y −2.3 m). Needs room x −0.6..5.2 m, y −2.8..+1.6 m.
 
 ```bash
+# exactly ONE of these: the tier B chose (choose_family.sh prints the same line)
+
+# most: 5 blends, fade, cruise 1.0. Expected about 16 s (sim 15.9 s; bridge 15.86 s; laptop SITL 15.58 s), tilt under 10°
+#   (sim max 5.7°, SITL 5.0°), clearance about 0.4 m
+CFGF=$(ros2 pkg prefix ps2rl_px4_bridge)/share/ps2rl_px4_bridge/config/cyl_online_tarot650_family_most.yaml
+ros2 launch ps2rl_px4_bridge ps2rl_cyl_online.launch.py config:=$CFGF obstacles:="1.5,-0.3,0.3;3.0,-1.0,0.3" goal:=4.6,-1.0 label:=D1_S_650_family_most
+
+# middle: 3 blends, fade, cruise 1.0. Expected about 17 s (sim 17.3 s; bridge 16.94 s; laptop SITL 17.49 s), tilt under
+#   10° (sim max 7.3°, SITL 6.6°), clearance about 0.45 m
 CFGF=$(ros2 pkg prefix ps2rl_px4_bridge)/share/ps2rl_px4_bridge/config/cyl_online_tarot650_family.yaml
-# D1 the two-cylinder layout with the final family. Expected about 22 s (sim 21.8 s, at most 24.2 s; bridge test 22.0 s;
-#    laptop SITL 22.06 s), tilt under 10°. The first cylinder sits on the straight line to the goal, so the vehicle
-#    may go round either side (the bridge test and the laptop SITL went right, below the second cylinder, to y -2.0 m).
-#    Needs room x -0.6..5.2 m, y -2.8..+1.6 m.
-ros2 launch ps2rl_px4_bridge ps2rl_cyl_online.launch.py config:=$CFGF obstacles:="1.5,-0.3,0.3;3.0,-1.0,0.3" goal:=4.6,-1.0 label:=D1_S_650_family_final
+ros2 launch ps2rl_px4_bridge ps2rl_cyl_online.launch.py config:=$CFGF obstacles:="1.5,-0.3,0.3;3.0,-1.0,0.3" goal:=4.6,-1.0 label:=D1_S_650_family_middle
+
+# least: 2 blends, ramp 0.15, cruise 0.5. Expected about 22 s (sim 21.8 s; bridge 21-22 s; laptop SITL 22.06 s), tilt
+#   under 10° (sim max 7.0°), clearance about 0.3 m; the blend cuts to the backup ~20 times along the cylinders
+CFGF=$(ros2 pkg prefix ps2rl_px4_bridge)/share/ps2rl_px4_bridge/config/cyl_online_tarot650_family_least.yaml
+ros2 launch ps2rl_px4_bridge ps2rl_cyl_online.launch.py config:=$CFGF obstacles:="1.5,-0.3,0.3;3.0,-1.0,0.3" goal:=4.6,-1.0 label:=D1_S_650_family_least
 ```
 
-The log's first lines must name the final family: `backup family strike (learned+reflex, learned+reflex(0.5 m/s, +90
-deg), learned+reflex(0.5 m/s, -90 deg); escape 0.5 m/s; blend ramp 0.15/decision; keeps the committed variant; select
-by deviation)`. The flight CSV has three more columns: `variant` (0 straight-away escape, 1 escape +90°, 2 escape
-−90°), `sigma` (reflex weight), `brake_end`.
-
-Fallback, only if B2/B3 failed for the final family but passed for `family ramp 0.25` (user's call):
-
-```bash
-ros2 launch ps2rl_px4_bridge ps2rl_cyl_online.launch.py config:=$CFGF obstacles:="1.5,-0.3,0.3;3.0,-1.0,0.3" goal:=4.6,-1.0 \
-  escape:='{"escape_speed": 0.5, "k_att": 3.0, "tilt_max_deg": 8.0, "a_evade": 1.0, "lam_rise_max": 0.25}' label:=D1_S_650_family_ramp
-```
+The log's first lines must name the tier: `5 blends` / `3 blends` / `2 blends`, and `backup family strike
+(learned+reflex, learned+reflex(0.5 m/s, +90 deg), learned+reflex(0.5 m/s, -90 deg); escape 0.5 m/s; ...; select by
+deviation; ...)` ending in `blend fades over h 0-1 m)` for most and middle, with `blend ramp 0.15/decision` for least.
+The flight CSV has three more columns: `variant` (0 straight-away escape, 1 escape +90°, 2 escape −90°), `sigma` (reflex
+weight), `brake_end`.
 
 ## Every flight
 
@@ -184,4 +191,5 @@ ros2 launch ps2rl_px4_bridge ps2rl_cyl_online.launch.py config:=$CFGF obstacles:
   11/21.
 - After: the summary lines at the end of the log, and `~/ps2rl_flights/cyl_online_650/<time>-<label>/` (flight.csv,
   summary.json, bridge_params.json). Send the folders and the ULogs for the comparison with the simulations
-  (`scripts/compare_cyl_flight_sim.py`, `scripts/plot_cyl_online_flight.py`).
+  (`scripts/compare_cyl_flight_sim.py`, `scripts/plot_cyl_online_flight.py`). To compare the day's flights:
+  `python3 ~/PS2-RL/scripts/plot_cyl_runs.py --root ~/ps2rl_flights/cyl_online_650 -n 3`.

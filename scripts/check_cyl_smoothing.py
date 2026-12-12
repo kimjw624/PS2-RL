@@ -5,7 +5,8 @@ _select_smooth) against a plain one-vehicle-at-a-time version of STRIKE's rule (
   - the largest certified blend up to the allowance; if only larger blends are certified, the smallest of those;
   - select_by deviation: the certified candidate nearest the nominal (within the allowance);
   - the allowance follows the applied blend and rises by lam_rise_max per decision (escape latch: allowance 0 while
-    latched, the latch set below escape_latch_on and released above escape_latch_off).
+    latched, the latch set below escape_latch_on and released above escape_latch_off);
+  - blend fade (not in STRIKE): the allowance is also at most (h - blend_h_on) / (blend_h_off - blend_h_on), in [0, 1].
 
     python3 scripts/check_cyl_smoothing.py            # prints mismatches 0 when the two agree
 """
@@ -32,6 +33,8 @@ def reference(lam, kk, good, cap, latch, h, k_com, e: EscapeConfig, dev=None):
         latch = True if h < e.escape_latch_on else (False if h > e.escape_latch_off else latch)
         if latch:
             cap = 0.0
+    if e.blend_h_off > 0.0:
+        cap = min(cap, min(max((h - e.blend_h_on) / (e.blend_h_off - e.blend_h_on), 0.0), 1.0))
     tie = [-1e-6 * k + (1e-3 if (e.prefer_committed_variant and k == k_com) else 0.0) for k in kk]
     within = [g and l <= cap + 1e-6 for g, l in zip(good, lam)]
     base = list(lam) if dev is None else [-dv + 1e-3 * l for dv, l in zip(dev, lam)]
@@ -60,7 +63,9 @@ def main(argv=None):
                   EscapeConfig(escape_latch_on=0.3, escape_latch_off=0.8),
                   EscapeConfig(lam_rise_max=0.25, escape_latch_on=0.5, escape_latch_off=1.0),
                   EscapeConfig(select_by="deviation"), EscapeConfig(select_by="deviation", lam_rise_max=0.25,
-                                                                    prefer_committed_variant=True)):
+                                                                    prefer_committed_variant=True),
+                  EscapeConfig(select_by="deviation", prefer_committed_variant=True, blend_h_on=0.0, blend_h_off=1.0),
+                  EscapeConfig(lam_rise_max=0.15, blend_h_on=0.2, blend_h_off=1.5)):
             f = OnlineFilter.__new__(OnlineFilter)
             f.esc, f.m = e, _M()
             f.cand_lam = np.repeat(np.asarray(lams, float), nv)            # lambda-major, as OnlineFilter

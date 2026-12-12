@@ -184,7 +184,9 @@ class CylOnlineRuntime:
                          + (f"; escape latch {esc['escape_latch_on']:g}/{esc['escape_latch_off']:g} m"
                             if esc.get('escape_latch_on', 0) > 0 else "")
                          + ("; keeps the committed variant" if esc.get('prefer_committed_variant') else "")
-                         + ("; select by deviation" if esc.get('select_by') == "deviation" else "") + ")"
+                         + ("; select by deviation" if esc.get('select_by') == "deviation" else "")
+                         + (f"; blend fades over h {esc['blend_h_on']:g}-{esc['blend_h_off']:g} m"
+                            if esc.get('blend_h_off', 0) > 0 else "") + ")"
                          if esc is not None else "; backup family flown")
                       + (f"; margin {cfg.margin:g} m" if float(cfg.margin) != 0.1 else ""))
         self.reset()

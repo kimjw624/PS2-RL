@@ -295,16 +295,20 @@ class OnlineFilter:
         blend up to the allowance (an escape latch sets it to 0); if only larger blends are certified, the smallest of
         those (the allowance never blocks a certificate). The allowance follows the applied blend and rises by
         lam_rise_max per decision; with dev (select_by deviation) the certified candidate closest to the nominal within
-        the allowance. Returns (ok_f, i_f, next allowance, latch)."""
+        the allowance; with blend_h_off > 0 the allowance is also at most (h - blend_h_on) / (blend_h_off - blend_h_on).
+        Returns (ok_f, i_f, next allowance, latch)."""
         e, E = self.esc, x.shape[0]
         cap = np.asarray(com.get("allow", np.ones(E)), float).copy()
         latch = np.asarray(com.get("esc_latch", np.zeros(E, bool)), bool).copy()
-        if e.escape_latch_on > 0.0:
+        if e.escape_latch_on > 0.0 or e.blend_h_off > 0.0:
             from ps2rl.online.escape import _h_min
             f = lambda a: np.ascontiguousarray(a, dtype=np.float64)
             h = np.array([_h_min(f(x[i]), f(obst[i]), self.m.r_drone, e.a_evade, e.delay)[0] for i in range(E)])
+        if e.escape_latch_on > 0.0:
             latch = (h < e.escape_latch_on) | (latch & ~(h > e.escape_latch_off))
             cap = np.where(latch, 0.0, cap)
+        if e.blend_h_off > 0.0:                           # the blend fade: the nominal's share falls with h
+            cap = np.minimum(cap, np.clip((h - e.blend_h_on) / (e.blend_h_off - e.blend_h_on), 0.0, 1.0))
         lam_c, k_c = self.cand_lam[None, :], self.cand_k[None, :]
         tie = -1e-6 * k_c                                 # equal blends: the earlier variant (as without smoothing)
         if e.prefer_committed_variant:

@@ -695,7 +695,57 @@ sandbox with the 11/21 calibration (worst case, ×1.5; `smooth_pi_timing.csv`): 
 (ramp-only about 6 / 11 ms); measured on the Pi by `scripts/pi_compute_bench/family_bench.sh` (runbook B2, pass:
 worst p99 ≤ 20 ms, max ≤ 30 ms) and the whole step by `tools/bench_fake.py` (runbook B3, max < 40 ms). Remaining:
 λ still dips to the backup about every half second while the vehicle slides round a cylinder (each time λ returns
-to 1 the straight nominal points into the cylinder again); left for later.
+to 1 the straight nominal points into the cylinder again). This version is now fallback 1 (below).
+
+**The final: the blend fade, 3 blends, cruise 1.0 m/s (2026-12-12 evening, chosen after the laptop SITL).** Why the
+version above pulses: the filter keeps the nominal (λ 1) until the rollout from it stops certifying, which happens
+right at the cylinder; one decision of the backup and λ = 1 certifies again, and the straight nominal points back
+into the cylinder. With the planner nominal there are no cuts at all. Tried without effect or worse
+(`results/cyl_online/family/pulse_screen.csv`, `pulse_round3.csv`, `pulse_swing.csv`): finer blend grids alone, more
+escape angles, σ triggers, `slide_along`, faster side escapes (tilt 10–16°); a slow ramp (0.02) or the escape latch
+cut the cuts from ~20 to ~5 per flight but each cut becomes a 2 s sideways run (path 2.2× the straight line, moving away
+from the goal 30 % of the time); a clearance hysteresis before the blend may rise stalled in a narrow gap (1 of 100
+random scenes) and a continuity weight was slower (both removed from the code).
+
+The fix, a new `escape` option (off by default, not in STRIKE): **blend fade**, `blend_h_on` / `blend_h_off` [m of h]:
+the allowance on the applied blend is also at most (h − on) / (off − on), clipped to [0, 1], h = STRIKE's margin at
+the state (`_select_smooth`). The nominal's share falls smoothly as a cylinder nears instead of being cut at the
+certificate's edge. Like the other options it only chooses among certified candidates (if only larger blends are
+certified, the smallest of those), so no certificate is lost (`scripts/check_cyl_smoothing.py`: 8000 cases, 0
+mismatches). Final `escape` (Tarot family YAML, with `blends: 3`, `cruise: 1.0`):
+`{"escape_speed": 0.5, "k_att": 3.0, "tilt_max_deg": 8.0, "a_evade": 1.0, "select_by": "deviation",
+"prefer_committed_variant": true, "escape_variants": [[0.5, 90], [0.5, -90]], "lqr_alternative": false,
+"blend_h_on": 0.0, "blend_h_off": 1.0}`.
+
+Two cylinders, simulation (`fade_fewer_candidates.csv`, `pulse_fade.csv`); λ changes = summed |Δλ| per second:
+
+| setting | candidates | time (max) | λ changes /s | accel RMS m/s² | tilt max | clearance |
+|---|---|---|---|---|---|---|
+| 2-blend final (fallback 1), cruise 0.5 | 6 | 21.8 (24.2) s | 1.80 | 0.43 | 7.0° | 0.28 m |
+| fade, 5 blends, cruise 0.5 | 15 | 23.0 (23.9) s | 0.38 | 0.14 | 2.9° | 0.50 m |
+| fade, 3 blends, cruise 0.5 | 9 | 24.0 (26.8) s | 0.50 | 0.10 | 2.7° | 0.53 m |
+| fade, 5 blends, cruise 1.0 (laptop SITL 15.58 s) | 15 | 15.9 (16.7) s | 0.91 | 0.34 | 5.7° | 0.39 m |
+| **fade, 3 blends, cruise 1.0 (the final)** | 9 | 17.3 (18.4) s | 1.24 | 0.49 | 7.3° | 0.44 m |
+| fade, 2 blends, cruise 1.0 | 6 | 22.8 (24.0) s | 1.65 | 0.85 | 11.4° | 0.68 m |
+| fade, 5 blends × 1 variant (no side escapes), 1.0 | 5 | 31.9 (39.3) s | 0.83 | 0.32 | 5.5° | 0.40 m |
+
+The final on the other courses: O3 11.1 s, S1 10.5 s, random 100 % 18.9 (max 26.6) s; no contact anywhere. Without the
+side escapes the fade backtracks (22–24 % of the time moving away from the goal); with 2 blends it is a hard switch
+again. At cruise 1.0 some swinging remains (the margin falls faster at speed); cruise 0.5 removes most of it. Bridge
+with the stand-in PX4, Tarot family YAML, two cylinders (`bridge_two_cyl_fade3x3.png`): the final 16.94 s, tilt 6.6°,
+clearance 0.47 m (cruise 0.5: 23.02 s, no cut, tilt 1.8°, clearance 0.57 m; the 2-blend final 20.97 s, 19 cuts).
+Laptop SITL (12/12, 5 blends): cruise 0.5 23.2 / 23.7 s with 1 cut; cruise 1.0 15.58 s, clearance 0.41 m, tilt 5.0°.
+
+Pi cost and the three tiers (user, 12/12 21:51: "test the three policies' computation times on the Raspberry Pi,
+then use the one that passes and has the most variants"). Rollouts per decision = candidates + the committed plan; by
+the 12/11 rule (worst case ≈ 3 ms + 0.77 ms per w128 rollout, × 1.5) **most** (5 blends × 3, fade, cruise 1.0;
+`cyl_online_tarot650_family_most.yaml`) ~23 ms, **middle** (3 × 3, fade, cruise 1.0; `cyl_online_tarot650_family.yaml`)
+~16 ms, **least** (2 × 3, ramp 0.15, cruise 0.5; `cyl_online_tarot650_family_least.yaml`, the 12/12 afternoon final)
+~13 ms, against p99 ≤ 20 ms / max ≤ 30 ms. Sandbox timings agree on the ratios but scatter by about 2× in absolute
+value, so the Pi decides: `scripts/pi_compute_bench/choose_family.sh` runs B1 (code checks), B2 (`family_bench.py`,
+decision time on CPU 3) and B3 (`tools/bench_fake.py`, the whole step through the real bridge, < 40 ms) for each tier
+and names the tier with the most candidates that passes, with its launch line (runbook B, D). To compare flights:
+`python3 scripts/plot_cyl_runs.py -n 3` (blend changes per second, cuts, path, clearance, tilt; one figure).
 
 ## 7. Files
 
@@ -710,8 +760,8 @@ to 1 the straight nominal points into the cylinder again); left for later.
 | `ps2rl/online/fast.py` | the compiled rollouts (numba) |
 | `ps2rl/online/escape.py` | STRIKE's escape family for `backup_family: strike` (section 6b) |
 | `scripts/check_cyl_escape.py` | the family's numba rollouts vs a numpy reference |
-| `scripts/check_cyl_smoothing.py` | the blend ramp / escape latch / deviation selection vs STRIKE's rule |
-| `scripts/pi_compute_bench/` | Pi decision-time benchmarks (`pi_compute_bench.sh`: lambda / backup grid; `family_bench.sh`: the family) |
+| `scripts/check_cyl_smoothing.py` | the blend ramp / escape latch / deviation selection / blend fade vs STRIKE's rule |
+| `scripts/pi_compute_bench/` | Pi decision-time benchmarks (`pi_compute_bench.sh`: lambda / backup grid; `family_bench.sh`: the family tiers; `choose_family.sh`: runbook B in one command, names the tier to fly) |
 | `results/cyl_online/family/` | family simulations, escape speeds, trajectories, Pi estimates |
 | `ps2rl/online/nominal.py` | go-to-goal + heading search |
 | `ps2rl/online/sim.py` | scenes (defaults: the O3 / S1 demo layouts; `R03_COURSE`), sensing, realistic plant, batched closed loop |
@@ -726,6 +776,7 @@ to 1 the straight nominal points into the cylinder again); left for later.
 | `ps2rl/deploy/cyl_online_runtime.py`, `cyl_online_flight.py` | the onboard controller and flight logic (section 6) |
 | `ps2rl/deploy/cyl_online_worker.py` | the controller in its own process (`process: true`) |
 | `scripts/rehearse_cyl_online_flight.py`, `scripts/plot_cyl_online_flight.py` | offline rehearsal; flight figure |
+| `scripts/plot_cyl_runs.py` | the last few flights side by side: blend changes per second, cuts, path, clearance, tilt; one figure |
 | `scripts/compare_cyl_flight_sim.py` | flights (SITL / hardware) against the simulations of the same course |
 | `results/cyl_online/` | bench, sweep and confirmation (table / report / figure), deployment test (`final`: O3 / S1; `final_r03`: the r 0.3 m course), start-distance and slalom-spacing sweeps (r 0.3 m), width comparison, compact candidates, rehearsal, SITL flights, Phase-I runs |
 

@@ -71,6 +71,10 @@ class EscapeConfig:
     select_by: str = "lambda"       # "lambda": the largest certified blend (STRIKE default); "deviation": the certified
                                     # candidate whose first command is closest to the nominal's (|u - u_nom| / scale,
                                     # STRIKE's GuidanceConfig.select_by), which lets angled escape variants be chosen
+    blend_h_on: float = 0.0         # [m of h] with blend_h_off > 0: the applied blend is at most (h - on) / (off - on),
+    blend_h_off: float = 0.0        # clipped to [0, 1], h STRIKE's margin at the state: the nominal's share fades as a
+                                    # cylinder nears instead of being cut at the certificate's edge (not in STRIKE; use
+                                    # 5 blends). Only chooses among certified candidates, so no certificate is lost
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "EscapeConfig":
@@ -93,12 +97,14 @@ class EscapeConfig:
             raise ValueError("escape_latch_off must exceed escape_latch_on")
         if c.select_by not in ("lambda", "deviation"):
             raise ValueError(f"select_by must be 'lambda' or 'deviation', got {c.select_by!r}")
+        if c.blend_h_off > 0.0 and not (c.blend_h_off > c.blend_h_on):
+            raise ValueError("blend_h_off must exceed blend_h_on")
         return c
 
     @property
     def smoothing(self) -> bool:
         return (self.lam_rise_max > 0.0 or self.escape_latch_on > 0.0 or self.prefer_committed_variant
-                or self.select_by == "deviation")
+                or self.select_by == "deviation" or self.blend_h_off > 0.0)
 
     def as_dict(self) -> dict:
         d = asdict(self)
