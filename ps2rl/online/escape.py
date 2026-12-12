@@ -59,6 +59,18 @@ class EscapeConfig:
     slide_along: bool = False       # near a cylinder the escape loses its component into it (STRIKE option, off)
     fresh_margin_h: float = 0.2     # [m of h] new plans end with h >= this, the committed plan with h >= 0 (STRIKE)
     brake_terminal: bool = True     # a rollout may end mid-escape where it can brake clear (STRIKE)
+    # smoothing near the safety boundary (STRIKE's GuidanceConfig options, all off by default; they only choose among
+    # certified candidates, so no certificate is lost):
+    lam_rise_max: float = 0.0       # > 0: the applied blend may rise by at most this per decision (it may always fall);
+                                    # if only larger blends are certified, the smallest of those (STRIKE)
+    escape_latch_on: float = 0.0    # > 0 [m of h]: once h drops below this, only blend 0 (the backup with its reflex) until
+                                    # h rises above escape_latch_off: a decisive escape (the smallest certified blend if 0
+                                    # is not certified) (STRIKE)
+    escape_latch_off: float = 1.0   # [m of h] release of the escape latch (STRIKE)
+    prefer_committed_variant: bool = False  # equal blends certified with several variants: keep the committed one (STRIKE)
+    select_by: str = "lambda"       # "lambda": the largest certified blend (STRIKE default); "deviation": the certified
+                                    # candidate whose first command is closest to the nominal's (|u - u_nom| / scale,
+                                    # STRIKE's GuidanceConfig.select_by), which lets angled escape variants be chosen
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "EscapeConfig":
@@ -75,7 +87,18 @@ class EscapeConfig:
             raise ValueError("trigger_off must exceed trigger_on")
         if c.a_evade <= 0.0 or c.escape_speed <= 0.0:
             raise ValueError("a_evade and escape_speed must be positive")
+        if c.lam_rise_max < 0.0:
+            raise ValueError("lam_rise_max must be >= 0")
+        if c.escape_latch_on > 0.0 and not (c.escape_latch_off > c.escape_latch_on):
+            raise ValueError("escape_latch_off must exceed escape_latch_on")
+        if c.select_by not in ("lambda", "deviation"):
+            raise ValueError(f"select_by must be 'lambda' or 'deviation', got {c.select_by!r}")
         return c
+
+    @property
+    def smoothing(self) -> bool:
+        return (self.lam_rise_max > 0.0 or self.escape_latch_on > 0.0 or self.prefer_committed_variant
+                or self.select_by == "deviation")
 
     def as_dict(self) -> dict:
         d = asdict(self)

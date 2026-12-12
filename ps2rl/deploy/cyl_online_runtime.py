@@ -179,7 +179,12 @@ class CylOnlineRuntime:
                       + (f" (search margin {cfg.search_margin:g} m)" if cfg.nominal == "planner" else "")
                       + f"; backup {backup.name} (width {self.actor.width if self.actor else '-'}), {cfg.blends} blends, "
                         f"horizon {cfg.horizon:g} s, period {cfg.period}, control period {1e3 * self.dt:.0f} ms, {self.backend}"
-                      + (f"; backup family strike ({', '.join(self.variant_labels)}; escape {esc['escape_speed']:g} m/s)"
+                      + (f"; backup family strike ({', '.join(self.variant_labels)}; escape {esc['escape_speed']:g} m/s"
+                         + (f"; blend ramp {esc['lam_rise_max']:g}/decision" if esc.get('lam_rise_max', 0) > 0 else "")
+                         + (f"; escape latch {esc['escape_latch_on']:g}/{esc['escape_latch_off']:g} m"
+                            if esc.get('escape_latch_on', 0) > 0 else "")
+                         + ("; keeps the committed variant" if esc.get('prefer_committed_variant') else "")
+                         + ("; select by deviation" if esc.get('select_by') == "deviation" else "") + ")"
                          if esc is not None else "; backup family flown")
                       + (f"; margin {cfg.margin:g} m" if float(cfg.margin) != 0.1 else ""))
         self.reset()

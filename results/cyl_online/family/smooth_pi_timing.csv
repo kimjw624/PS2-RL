@@ -1,0 +1,7 @@
+config,case,local_ms,kernel_ms,pi_raw_median,pi_raw_p99,vs_flown_worst,pi_est_ms,pi_est_p99_ms
+flown (11/21 filter),worst,0.751,0.288,10.158,19.94,1.0,6.8,13.348
+flown (11/21 filter),typical,0.662,0.206,9.194,17.451,0.905,6.155,11.683
+R25 ramp 0.25 (now),worst,0.721,0.44,8.81,16.404,0.867,5.898,10.981
+R25 ramp 0.25 (now),typical,0.695,0.428,8.49,14.843,0.836,5.683,9.937
+N90 ramp 0.15,worst,1.235,0.794,14.882,23.636,1.465,9.962,15.823
+N90 ramp 0.15,typical,1.191,0.761,14.345,17.682,1.412,9.603,11.837

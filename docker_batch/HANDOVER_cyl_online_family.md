@@ -1,19 +1,52 @@
-# Handover: STRIKE behaviour-family backups for the obstacle-only online filter (2026-12-11)
+# Handover: STRIKE behaviour-family backups for the obstacle-only online filter (updated 2026-12-12)
 
-For whoever continues this work. Read first: `docker_batch/README_cyl_online.md` (the whole track; §6b is this step),
-then `docker_batch/RUNBOOK_cyl_online.md` (what to run on the Pi and in which order), then
-`results/cyl_online/family/README.md`.
+For whoever continues this work. The step-by-step commands are in `docker_batch/RUNBOOK_cyl_online.md`; the method and
+all results in `docker_batch/README_cyl_online.md` §6b; the data in `results/cyl_online/family/`.
+
+## Start here: the day the Raspberry Pi is available
+
+Goal: confirm on the Pi that the final family fits the 40 ms control period before it is flown. About 15 min, no
+vehicle, nothing else running on the Pi (no bridge, Agent or PX4 SITL).
+
+1. **Update** (runbook A): `git pull` both branches (PS2-RL `feat/strike-online-family`, dual_stage_rl
+   `feat/cyl-online-family`), `colcon build --packages-select ps2rl_px4_bridge` in `~/ros2_px4_ws`, source it.
+2. **numba for the node's Python** (runbook A): the controller runs with the Python on the first line of the node's
+   launcher (`$(ros2 pkg prefix ps2rl_px4_bridge)/lib/ps2rl_px4_bridge/ps2rl_cyl_online`); it must import numba.
+   The family refuses to start without it ("the escape family needs numba; importing it failed in <python>: ...").
+3. **B1, correct code** (2 min): `python3 scripts/check_cyl_escape.py --states 100` and
+   `python3 scripts/check_cyl_smoothing.py` in `~/PS2-RL`; every line ends in `mismatches 0`.
+4. **B2, decision time** (5–10 min): `bash ~/PS2-RL/scripts/pi_compute_bench/family_bench.sh`. The `family final`
+   line must say `PASS` (worst case p99 ≤ 20 ms, max ≤ 30 ms). It also fills the numba cache the flight uses.
+5. **B3, the whole control step through the real bridge** (1 min): `tools/bench_fake.py` with
+   `config/cyl_online_tarot650_family.yaml` on the two-cylinder layout (exact line in runbook B3). Pass: goal reached,
+   steps ≥ 99 %, **whole step max < 40 ms**, p95 ≤ 30 ms, PX4 command gap p95 ≤ 50 ms, no failsafe.
+6. **Send back** the archive from runbook B4 (`~/pi_compute_<time>.tar.gz`).
+7. **Decide**: fly the final family (runbook D) only if B1–B3 pass. If only the ramp-only fallback passes, flying it
+   is the user's call (it crawls along the first cylinder). If neither passes, the family is not flown on this Pi.
+
+Expected (sandbox, scaled to the Pi with the 11/21 calibration): final family about 10 ms median, 16 ms p99 per
+decision (worst case); the 11/21 filter onboard had median 2.9–4.0 ms, max 7.3 ms, whole step max 16.3 ms.
+
+## Flight-day plan (user, 2026-12-12)
+
+1. Pi compute check (above).
+2. Repeat the two 11/21 flights exactly as flown then, with the original filter (`cyl_online_tarot650.yaml`,
+   `backup_family` unset): the single-cylinder case (11/21 G1 planner or G2 straight) and the two-cylinder layout
+   with the planner nominal + filter (11/21 S). Runbook C.
+3. Then, only if the compute check passed, one flight of the final family on the two-cylinder layout with the straight
+   nominal (`cyl_online_tarot650_family.yaml`). Runbook D.
 
 ## Where things stand
 
 - **Hardware 2026-11-21** (Tarot 650, Pi 4B, PX4 v1.17, outdoors): four flights with the filter as it was (learned
   w128 backup alone, λ {1, 0}, 40 ms) all reached the goal. With the straight nominal near two cylinders the vehicle
   held its hover for long stretches (log_39: 33 % of steps).
-- **This step:** STRIKE's behaviour family as the backup, behind one switch, `backup_family` (`flown` default = the
-  11/21 filter, unchanged; `strike` = the family). User's requirements (2026-12-11): straight nominal only ("a nominal
-  that does not consider safety at all, combined with our filter"); STRIKE-faithful first; decision budget 12 ms on the
-  Pi; disturbance studies left out (an option); repeat the 11/21 flights before trying the family.
-- **Status:** implemented, checked, simulated, benchmarked in the sandbox. **Not yet run on the Pi or flown.**
+- **This work:** STRIKE's behaviour family as the backup, behind one switch, `backup_family` (`flown` default = the
+  11/21 filter, unchanged; `strike` = the family). User's requirements: straight nominal only for the family ("a
+  nominal that does not consider safety at all, combined with our filter"); STRIKE-faithful; about 0.5 m/s and
+  attitude never over 10°; less oscillation; the original version kept for the flight-day repeats.
+- **Status:** implemented, checked, simulated, run through the real bridge with a stand-in PX4, and flown in the laptop
+  SITL (Gazebo x500, 12/12: two cylinders, 22.06 s). **Not yet run on the Pi or flown on hardware.**
 
 ## Branches
 
@@ -22,80 +55,86 @@ then `docker_batch/RUNBOOK_cyl_online.md` (what to run on the Pi and in which or
 | `kimjw624/ps2-rl` | `feat/strike-online-family` | `feat/strike-online` f750c72 |
 | `saluv1/dual_stage_rl` | `feat/cyl-online-family` | `feat/cyl-online-bridge` 0513b8a |
 
-## What the family is (`ps2rl/online/escape.py`)
+## The final family (`ps2rl/online/escape.py`, `ps2rl/online/filter.py`)
 
-- Margin h = clearance − s·0.2 − s²/(2·2) (s: approach speed): STRIKE's h_c with the chasers at rest.
-- Reflex: weight 0 above h = 2.0 m, 1 below 0.5 m; a velocity loop away from the most critical cylinder at 1.0 m/s
-  (tilt ≤ 25°), deflected by cylinders near the hover point, climbing to ≥ 1 m above the floor.
-- Variants: learned w128 + reflex, hover LQR + reflex (STRIKE's defaults). Options: `escape_variants` (speed, angle),
-  `learned_alone`. Every blend × every variant is a candidate; the committed plan keeps its variant.
-- A rollout (1 s) certifies when it ends in the base set with the reflex off, or where it can brake clear (the braking
-  segment and the hover room at the stop point clear; h ≥ 0.2 m for a new plan, ≥ 0 for the committed one). As in
-  STRIKE, the braking end is **not an invariant set**: the certificate covers 1 s plus a braking check, not forever.
-- No training: it reuses the exported w128 backup and the hover LQR.
+- Margin h = clearance − s·0.2 − s²/(2·a_evade) (s: approach speed): STRIKE's h_c with the chasers at rest.
+- Reflex: weight σ 0 above h = 2.0 m, 1 below 0.5 m; a velocity loop away from the most critical cylinder, turned by
+  the variant's angle, deflected by cylinders near the hover point, climbing to ≥ 1 m above the floor.
+- Variants (final): learned w128 + reflex straight away, learned + reflex at +90°, learned + reflex at −90°. Every
+  blend (λ 1, 0) × every variant is a candidate; a rollout (1 s) certifies when it ends in the base set with the reflex
+  off, or where it can brake clear. As in STRIKE, the braking end is **not an invariant set**.
+- Selection (final): STRIKE's `select_by: deviation` — the certified candidate whose first command is closest to the
+  nominal's, within the blend ramp's allowance (λ may rise 0.15 per decision, may always fall; if only larger blends
+  are certified, the smallest of those); equal choices keep the committed variant. The selection only chooses among
+  certified candidates: no certificate is lost.
+- No training: it reuses the exported w128 backup.
 
 ## Settings chosen and why
 
 | setting | value | why |
 |---|---|---|
-| `backup_family` | `strike` for the family flights | 100 % success in simulation on all courses (flown: 15 % on the 11/21 two-cylinder course, 56 % random) |
-| `blends` | 2 (λ 1, 0) | λ {1, ½, 0} gave nothing and costs more |
-| `escape_variants` | none | ±60° variants exceeded 12 ms on the Pi (est. 14.9 / 19.9 ms) and were chosen in ≤ 1.5 % of decisions |
-| `escape_speed` | 1.0 m/s | a target speed for the reflex's share, not extra speed: the vehicle's peak stayed at the 1 m/s cruise for 0.5–1.0. 0.5 gave more clearance (0.24 vs 0.16 m) but was 2–5 s slower in simulation and held 20 s in front of the first cylinder in a bridge test |
-| `margin` | 0.1 | user's decision (virtual cylinders); 0.27 would keep 0.1 m beyond the Tarot 650's 0.52 m radius (random scenes 74 %) |
+| `backup_family` | `strike` for the family flight | 100 % success in simulation on all courses (flown: 15 % on the 11/21 two-cylinder course with the straight nominal, 56 % random) |
+| `margin` | 0.1 | user's decision (virtual cylinders) |
+| cruise, escape speed | 0.5 m/s | user: about 0.5 m/s. At 1 m/s the family tilted 22–27° in SITL and simulation |
+| `k_att`, `tilt_max_deg`, `a_evade` | 3, 8°, 1.0 m/s² | user: attitude never over 10°. Final family tilt ≤ 7.2° in simulation, 5.4–5.6° in the rehearsal and bridge test |
+| `select_by` + `escape_variants` | deviation, ±90° at 0.5 m/s | removes the crawl along the first cylinder: two cylinders 21.8 s vs 36.0 s, creep 0.20 vs 0.60 (README §6b) |
+| `lqr_alternative` | false | the hover-LQR variant added nothing with deviation; one variant fewer to compute |
+| `prefer_committed_variant` | true | keeps the side once chosen (STRIKE option) |
+| `lam_rise_max` | 0.15 | blend ramp, with deviation + ±90° on two cylinders: 1.8 switches/s (ramp 0: 7.9; 0.25: 2.6; 0.10: 1.4 but worst case 27.2 s vs 24.2 s) |
+| `blends` | 2 (λ 1, 0) | three blends switch more and cost more |
 
-## Verification done (agent sandbox, 2 x86 cores, Python 3.12/3.13, numba)
+Versions kept: the original flown filter (`cyl_online_tarot650.yaml`, unchanged, replays the 11/21 decisions 100 %);
+the ramp-only family (12/12 morning) and the 12/11 gentle family, each a one-line `escape:=` override (YAML header).
+Every new option is off by default in the code.
 
-- `scripts/check_cyl_escape.py`: the numba family rollouts and commands vs an independent numpy implementation:
-  0 mismatches (thousands of rows: 6 variants, 3 blends, fresh and committed).
-- Flown path unchanged: replay of the 11/21 onboard decisions (logs 37, 39) 100 %; `check_cyl_online_fast.py` OK;
-  `eval_cyl_final.py --hold 2` reproduces `results/cyl_online/control_period/final_40ms/summary.json` exactly.
-- Bridge with a stand-in PX4 over real ROS 2 (`tools/bench_fake.py`, `cyl_online_tarot650.yaml`): flown 339/339
-  steps (O3); family 305/305 (O3, 0.5 m/s), two-cylinder course 429/429, goal 16.3 s (1.0 m/s); also on an emulated
-  slow core. Found and fixed: the family's command
-  kernel compiled at the first control step (1.3 s, offboard lost); the runtime's warm-up now compiles it.
-- `cyl_online_tarot650.yaml` reproduces the 11/21 `bridge_params.json` (only the new keys differ).
+## Verification done (agent sandbox, 2 x86 cores, Python 3.12, numba 0.60)
 
-## Results (details: `results/cyl_online/family/`)
+- `scripts/check_cyl_escape.py`: numba family rollouts and commands vs an independent numpy implementation, 0
+  mismatches. `scripts/check_cyl_smoothing.py`: the ramp / latch / deviation selection vs a plain version of STRIKE's
+  rule, 0 mismatches in 6000 cases.
+- Flown path unchanged: replay of the 11/21 onboard decisions (logs 37, 39) 100 %; `check_cyl_online_fast.py` OK.
+- Bridge with a stand-in PX4 over real ROS 2 (`tools/bench_fake.py`), Tarot family YAML, two cylinders: goal 22.0 s,
+  550/550 steps, decision max 2.4 ms, whole step max 6.8 ms (x86), tilt 5.6°, clearance 0.31 m.
+- Offline rehearsal (`scripts/rehearse_cyl_online_flight.py`) on the agent's machine and on the user's laptop:
+  identical, goal 21.64 s, 42 switches, clearance 0.31 m.
+- Laptop SITL (Gazebo x500, 12/12): goal 22.06 s (ramp-only 30.65 s), no crawl, clearance about 0.35 m.
+- `scripts/pi_compute_bench/family_bench.py` runs end to end on the 11/21 records (sandbox: all PASS).
 
-| course (episodes) | flown: success / time | family 1.0 m/s: success / time / min clearance |
-|---|---|---|
-| O3-Tarot (20) | 100 % / 12.7 s | 100 % / 9.2 s / 0.16 m |
-| 11/21 two-cylinder (20) | 15 % / 35.3 s | 100 % / 15.3 s / 0.16 m |
-| S1 (20) | 100 % / 13.4 s | 100 % / 8.1 s / 0.19 m |
-| random (100) | 56 % / 20.7 s | 100 % / 16.2 s / 0.18 m |
+## Results (details: README §6b, `results/cyl_online/family/`)
 
-No contact. Estimated Pi decision time (worst ×1.5): flown 6.8 ms, family about 7.5–8 ms; whole step on 11/21 was
-10.3–11.8 ms median, 16.3 max, so about +1–2 ms.
+| course (episodes) | flown filter, 1 m/s | family ramp 0.25, 0.5 m/s | final family, 0.5 m/s |
+|---|---|---|---|
+| O3-Tarot (20) | 100 % / 12.7 s | 100 % / 19.1 s | 100 % / 14.1 s |
+| 11/21 two-cylinder, straight (20) | 15 % / 35.3 s | 100 % / 36.0 s | 100 % / 21.8 s |
+| S1 (20) | 100 % / 13.4 s | 100 % / 16.2 s | 100 % / 13.1 s |
+| random (100) | 56 % / 20.7 s | 100 % / 31.9 s | 100 % / 30.4 s |
 
-**Laptop SITL (Gazebo x500, 2026-12-11), straight nominal:** one cylinder: flown 13.5 s, family 9.45 / 9.29 s (sim
-12.7 / 9.2 s); two cylinders: flown never left the start (held 99 %, time-out at 45 s), family 17.8 s round the right
-side, below the second cylinder (y −2.2 m), where the simulation went round the left: the first cylinder is on the
-straight line to the goal, so either side can happen. Keep y −2.8..+1.6 m clear for that flight. Every control step on
-time (decision ≤ 6.4 ms, step ≤ 14 ms).
+No contact in any family run. Remaining: λ still dips to the backup about every half second while the vehicle slides
+round a cylinder (each time λ returns to 1 the straight nominal points into the cylinder again); left for later
+(user, 12/12). A faster escape (0.7 m/s) cuts the dips by a quarter to a third but reaches 10° tilt.
 
 ## How estimates were made (so they can be redone)
 
 - Simulation: `ps2rl.online.sim.run_episodes`, `PlantConfig()` defaults (0–2 step delay, rate lag 0.03–0.08 s,
-  noise), no wind, `hold 2`, the courses in `results/cyl_online/family/README.md`, seed 0 (plant seed 11).
-- Pi time: replay the 11/21 flight states through `OnlineFilter` (as `scripts/pi_compute_bench/run_grid.py`), split
-  each decision into Python time and rollout-kernel time, Pi ≈ 15.7 × Python + 10.0 × kernel (fitted to the 11/21
-  onboard decision times), × 1.5 for the observed jitter. The Pi measures directly with `family_bench.sh`.
+  noise), no wind, `hold 2` (40 ms), the courses in `results/cyl_online/family/README.md`, seed 0 (plant seed 11),
+  120 s episodes.
+- Pi time: decide() timed in the sandbox with every rollout running the whole horizon (worst case), split into
+  rollout-kernel and Python time, Pi ≈ 15.7 × Python + 10.0 × kernel (fitted to the 11/21 onboard decision times),
+  × 1.5 for the observed jitter, scaled so the flown filter gives its 6.8 ms. The Pi measures directly (B2, B3).
 
 ## Open items
 
-1. Run the runbook's part B on the Pi (decision time, bridge with the stand-in PX4). If it fails, the family is not
-   flown as it stands.
-2. Hardware: repeat flights (part C), then the family (part D). Compare flights with simulations
-   (`scripts/compare_cyl_flight_sim.py`, `scripts/plot_cyl_online_flight.py`).
+1. The Pi compute check (above) and then the flight day (runbook C, D).
+2. The λ dips along a cylinder (see Results). Ideas not tried: a nominal that leans to the side already being passed;
+   ramping toward the deviation-chosen variant's blend.
 3. The braking end is not invariant (STRIKE's known gap). Disturbance (push) studies with the family are left out.
 4. Earlier items still open: the source of the 0.6–0.8 m/s² push estimate (level calibration / motor alignment);
    a fitted Tarot thrust map (the linear map tops out at 1.37 g); end-to-end latency logging; real obstacles.
-5. If more margin is wanted on hardware: `margin:=0.27`, or `escape:='{"escape_speed": 0.5}'` (0.24 m clearance in
-   simulation; watch for holds in front of the first cylinder).
 
 ## People and conventions
 
 User: Jungwon Kim (SNU Aerospace). The Pi and the vehicle are run by the user's side (the Pi's account is `/home/jay`).
 Training, if ever needed, goes on the user's laptop GPU (`docker_batch/run_cyl_online_phase1.sh`). Bridge changes need
-`colcon build --packages-select ps2rl_px4_bridge` and a new shell.
+`colcon build --packages-select ps2rl_px4_bridge` and a new shell. Laptop SITL: container `px4sitl`, `~/ws_shared`,
+three terminals (Agent `MicroXRCEAgent udp4 -p 8888`, `make px4_sitl gz_x500`, the launch), records in
+`~/ws_shared/experiments/cyl_online/`.

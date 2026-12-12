@@ -43,6 +43,7 @@ safe set is checked at every model step, the base set (and the latch) only at co
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import sys
 import time
 from typing import Callable
 
@@ -132,9 +133,9 @@ class OnlineFilter:
         self.esc = self.var = None
         if cfg.escape is not None:                                  # STRIKE's family (ps2rl.online.escape)
             from ps2rl.online.escape import EscapeConfig, VariantTable, reflex_constants
-            from ps2rl.online.fast import HAVE_NUMBA as _hn
+            from ps2rl.online.fast import HAVE_NUMBA as _hn, NUMBA_ERROR as _ne
             if not _hn:
-                raise ValueError("the escape family needs numba")
+                raise ValueError(f"the escape family needs numba; importing it failed in {sys.executable}: {_ne}")
             self.esc = EscapeConfig.from_dict(cfg.escape)
             self.var = VariantTable(self.esc)
             if self.var.learned.any() and actor is None:
@@ -164,7 +165,7 @@ class OnlineFilter:
         E = x.shape[0]
         self.committed = {"view": local_view(self.m, x, obst, self.cfg.obstacle_range), "obst": obst.copy(),
                           "goal": goal.copy(), "k": np.zeros(E, int), "latched": np.zeros(E, bool),
-                          "a0": x[:, 0:3].copy()}
+                          "a0": x[:, 0:3].copy(), "allow": np.ones(E), "esc_latch": np.zeros(E, bool)}
         self.plan = None
 
     # ------------------------------------------------------------------ backups
@@ -245,6 +246,18 @@ class OnlineFilter:
         cert = (hit & ~fail).reshape(E, R)
         ok_f = cert[:, :C].any(axis=1)
         i_f = np.argmax(cert[:, :C], axis=1)
+        smooth = self.esc is not None and self.esc.smoothing
+        if smooth:                                         # STRIKE's smoothing: another certified candidate, maybe
+            dev = None
+            if self.esc.select_by == "deviation":          # each candidate's first command against the nominal's
+                nv = len(self.var)                         # every variant's backup command at x, in one call
+                rep = lambda a: np.repeat(a, nv, axis=0)
+                ubs = self.family_action(rep(x), rep(fresh_view), rep(obst), np.tile(np.arange(nv), E),
+                                         rep(d)).reshape(E, nv, 4)                                     # (E, V, 4)
+                lc = self.cand_lam[None, :, None]
+                U = np.clip(lc * u_nom[:, None, :] + (1.0 - lc) * ubs[:, self.cand_k], m.low, m.high)
+                dev = np.sqrt((((U - u_nom[:, None, :]) / m.scale) ** 2).sum(axis=2))
+            ok_f, i_f, allow_n, esc_latch = self._select_smooth(x, obst, cert[:, :C], com, dev)
         ok_c = cert[:, C]
         # held hover at the latched anchor, P steps (certified: level <= c_B throughout and the anchor clear)
         latched = com["latched"] & cfg.hover_latch
@@ -264,12 +277,48 @@ class OnlineFilter:
             Xh_P = Xh
         plan = self._choose(x, obst, goal, d, E, R, C, P, lam, rows_k, fresh_view, cert, ok_f, i_f, ok_c, latched, ok_h,
                             Xh_P, X_P, b_P, used, steps, t0)
+        if self.esc is not None:                           # the smoothing state rides with the committed plan
+            self.committed["allow"] = allow_n if smooth else np.ones(E)
+            self.committed["esc_latch"] = esc_latch if smooth else np.zeros(E, bool)
+            if smooth:
+                plan.stats["allow"] = allow_n.copy()
+                plan.stats["esc_latch"] = esc_latch.copy()
         if brake is not None:                              # family: which certificates are braking ends
             br = (brake & (hit & ~fail)).reshape(E, R)
             row = np.where(ok_f, i_f, C)
             plan.stats["brake_end"] = br[np.arange(E), row] & (ok_f | (~latched & ok_c))
             plan.stats["n_brake"] = br[:, :C].sum(axis=1)
         return plan
+
+    def _select_smooth(self, x, obst, good, com, dev=None):
+        """STRIKE's smoothing among the certified fresh candidates (good: (E, C)), as strike_filter: the largest certified
+        blend up to the allowance (an escape latch sets it to 0); if only larger blends are certified, the smallest of
+        those (the allowance never blocks a certificate). The allowance follows the applied blend and rises by
+        lam_rise_max per decision; with dev (select_by deviation) the certified candidate closest to the nominal within
+        the allowance. Returns (ok_f, i_f, next allowance, latch)."""
+        e, E = self.esc, x.shape[0]
+        cap = np.asarray(com.get("allow", np.ones(E)), float).copy()
+        latch = np.asarray(com.get("esc_latch", np.zeros(E, bool)), bool).copy()
+        if e.escape_latch_on > 0.0:
+            from ps2rl.online.escape import _h_min
+            f = lambda a: np.ascontiguousarray(a, dtype=np.float64)
+            h = np.array([_h_min(f(x[i]), f(obst[i]), self.m.r_drone, e.a_evade, e.delay)[0] for i in range(E)])
+            latch = (h < e.escape_latch_on) | (latch & ~(h > e.escape_latch_off))
+            cap = np.where(latch, 0.0, cap)
+        lam_c, k_c = self.cand_lam[None, :], self.cand_k[None, :]
+        tie = -1e-6 * k_c                                 # equal blends: the earlier variant (as without smoothing)
+        if e.prefer_committed_variant:
+            tie = tie + np.where(k_c == np.asarray(com["k"])[:, None], 1e-3, 0.0)
+        within = lam_c <= cap[:, None] + 1e-6
+        base = lam_c if dev is None else -dev + 1e-3 * lam_c          # select_by deviation (STRIKE)
+        key = np.where(good & within, base + tie, np.where(good, -1e6 - lam_c + tie, -1e9))
+        i_f = np.argmax(key, axis=1)
+        ok_f = good.any(axis=1)
+        lam_app = np.where(ok_f, self.cand_lam[i_f], 0.0)
+        binding = (good & ~within).any(axis=1)            # the allowance held back a certified larger blend
+        rise = e.lam_rise_max if e.lam_rise_max > 0.0 else 1.0       # latch alone: back to full blends at once
+        allow_n = np.minimum(1.0, np.maximum(np.where(binding, cap, lam_app), lam_app) + rise)
+        return ok_f, i_f, allow_n, latch
 
     def _rollouts_family(self, X, N, lam_r, u_nom, R, rows_k, views, obs_r, d_r, extra, C, E):
         from ps2rl.online.escape import kernel_family

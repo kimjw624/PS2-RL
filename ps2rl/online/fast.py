@@ -23,9 +23,11 @@ import numpy as np
 try:
     import numba as nb
     HAVE_NUMBA = True
-except Exception:  # pragma: no cover - numba is optional
+    NUMBA_ERROR = ""
+except Exception as _e:  # pragma: no cover - numba is optional
     nb = None
     HAVE_NUMBA = False
+    NUMBA_ERROR = f"{type(_e).__name__}: {_e}"            # why the import failed (shown by the escape family's error)
 
 ABSENT = 1.0e3
 

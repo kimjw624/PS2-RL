@@ -597,9 +597,105 @@ the simulation of the same course (`scripts/compare_cyl_flight_sim.py`, 20 episo
 | 11/21 two cylinders | flown | time-out after 45 s at the start (held 99 %) | 85 % time-outs |
 | 11/21 two cylinders | family | goal 17.8 s, clearance 0.19 m, round the right (y -2.2 m) | 15.3 s, round the left |
 
-Decision median 1.6-2.8 ms, max 6.4 ms; whole step max 9-14 ms against 40 ms; every step on time. `margin: 0.27` keeps 0.1 m beyond the Tarot 650's 0.52 m
+Decision median 1.6-2.8 ms, max 6.4 ms; whole step max 9-14 ms against 40 ms; every step on time.
+
+**Too aggressive at 1 m/s, so the Tarot flies it slow and gentle.** In SITL the family tilted up to 22-23 deg (flown
+7 deg; the 11/21 hardware flights 7-10.5 deg) with the roll/pitch rate command at its 2 rad/s limit 8-11 % of the time:
+the zigzag in the paths. The cause is the reflex's attitude gain (STRIKE's k_att 10) against this box; its tilt limit
+alone does little (25 -> 15 deg: max 25 -> 23 deg). Requirement (user, 2026-12-11): attitude never over 10 deg, about
+0.5 m/s. `config/cyl_online_tarot650_family.yaml` (bridge) sets cruise 0.5 m/s and
+`escape '{"escape_speed": 0.5, "k_att": 3.0, "tilt_max_deg": 8.0, "a_evade": 1.0}'` (a_evade within g tan 8 deg, so
+the margin and the braking end credit no more braking than the reflex can give), timeout 90 s, tilt abort 15 deg.
+Simulation (`results/cyl_online/family/slow_gentle_table.csv`, 120 s episodes):
+
+| course | family, slow + gentle: success / mean (max) time / tilt max / clearance | flown at 0.5 m/s: success / time |
+|---|---|---|
+| O3-Tarot | 100 % / 18.3 (20.1) s / 6.7 deg / 0.22 m | 100 % / 18.6 s |
+| 11/21 two cylinders | 100 % / 35.3 (44.1) s / 7.1 deg / 0.23 m | 100 % / 66.5 s (held 64 %) |
+| S1 | 100 % / 15.7 (16.9) s / 6.6 deg / 0.23 m | 100 % / 18.4 s |
+| random (100) | 100 % / 31.5 (52.3) s / 7.0 deg / 0.21 m | 73 % (27 % time out) |
+
+No contact; rate commands never at the limit. Gentler still (gain 2, tilt 6 deg, braking 0.8): tilt <= 5.8 deg, a little
+slower; escape 0.3 m/s: clearance 0.37-0.39 m, two-cylinder 52 s; cruise and escape 0.3: up to 115 s. Bridge with the
+stand-in PX4, two-cylinder layout, this YAML: goal 33.6 s, 841/841 steps, tilt max 5.2 deg, speed <= 0.50 m/s. `margin: 0.27` keeps 0.1 m beyond the Tarot 650's 0.52 m
 (fixed courses 100 %, random 74 %); the cylinders are virtual, so 0.1 is kept. Run
 `scripts/pi_compute_bench/family_bench.sh` on the Pi before flying the family.
+
+**Less wobble: STRIKE's blend ramp (2026-12-12).** In the slow, gentle family the blend switched between the nominal
+(1) and the backup (0) 5-9 times a second near the cylinders, and those switches made most of the wobble: on one
+two-cylinder flight 77 % of the change in the roll/pitch rate command came at a switch (0.78 rad/s per switch against
+0.12 rad/s on a steady step). STRIKE's own smoothing options (`ps2rl/cil/strike_filter.py`) are now in the online
+filter, as keys of the `escape` JSON, all off by default (`ps2rl/online/filter.py::_select_smooth`):
+
+- `lam_rise_max` (blend ramp): the applied blend may rise by at most this per decision and may always fall; if only
+  larger blends are certified, the smallest of those. With blends 1 and 0 and 0.25, the blend comes back to the
+  nominal 4 decisions (160 ms) after a cut at the earliest, instead of at the next one.
+- `escape_latch_on` / `escape_latch_off` [m of h]: below `on`, blend 0 only (a decisive escape) until h is above `off`.
+- `prefer_committed_variant`: among equal blends, the committed variant.
+
+They only choose among certified candidates: the rollouts, the certificate and the flown path are unchanged, and the
+cost is one small numpy step (0.04 ms median, 0.12 ms p99 locally; about 1 ms on the Pi by the 15.7x rule).
+`config/cyl_online_tarot650_family.yaml` set `lam_rise_max 0.25` (12/12 morning; superseded below). Simulation, slow + gentle base, 120 s
+episodes (`results/cyl_online/family/smoothing_summary.csv`; every version tried in `smoothing_table.csv`);
+blend switches / rate-command change per step [rad/s] / mean (max) time / tilt max / clearance:
+
+| course | now | ramp 0.25 (YAML) | ramp 0.1 |
+|---|---|---|---|
+| O3-Tarot | 7.2/s / 0.32 / 18.3 (20.1) s / 6.7° / 0.22 m | 2.4/s / 0.20 / 19.1 (20.6) s / 8.3° / 0.26 m | 1.4/s / 0.17 / 21.4 (23.3) s / 8.6° / 0.32 m |
+| 11/21 two cylinders | 8.6/s / 0.36 / 35.3 (44.1) s / 7.1° / 0.23 m | 2.8/s / 0.21 / 36.0 (46.4) s / 8.5° / 0.26 m | 1.6/s / 0.18 / 40.0 (53.9) s / 8.9° / 0.31 m |
+| S1 | 5.4/s / 0.27 / 15.7 (16.9) s / 6.6° / 0.23 m | 1.8/s / 0.18 / 16.2 (17.5) s / 7.2° / 0.26 m | 1.1/s / 0.17 / 17.8 (19.5) s / 8.5° / 0.31 m |
+| random (100) | 1.5/s / 0.17 / 31.5 (52.3) s / 7.0° / 0.21 m | 0.5/s / 0.15 / 31.9 (61.1) s / 7.1° / 0.27 m | 0.3/s / 0.15 / 32.7 (54.0) s / 9.0° / 0.32 m |
+
+All 100 %, no contact, no holds. The tilt rises a little because the backup is applied longer (still under 10 deg).
+Bridge with the stand-in PX4, two-cylinder layout, this YAML: without the ramp 218 switches, 0.241 rad/s per step,
+goal 34.5 s, tilt max 3.8 deg, clearance 0.24 m; with it 92, 0.151, 33.8 s, 4.9 deg, 0.27 m; decision p95 1.1-1.2 ms.
+Not taken: the escape latch (STRIKE's 0.5/1.0 m: random scenes 76 %, the rest time out, two-cylinder 62 s; 0.2/0.5 m:
+hardly smoother, tilt 10.4 deg); a finer blend grid (λ {1, ½, 0} alone switches more; with the ramp it is about the
+same as λ {1, 0} with the ramp, at more rollouts); a ramp in time on the reflex weight σ (σ is already a ramp in
+distance, 2 m to 0.5 m of h; a ramp in time would need every rollout to carry σ's memory, a change to STRIKE's backup);
+a low-pass on the command after the filter (the command would no longer be the one the rollouts checked); preferring
+the committed variant (no effect here). Check: `scripts/check_cyl_smoothing.py` (the selection against a
+one-vehicle-at-a-time version of STRIKE's rule: 0 mismatches in 4000 cases).
+
+**Final family: deviation selection with ±90° escapes (2026-12-12, flown in the laptop SITL).** In the laptop SITL
+the ramp version reached the goal (two cylinders, 30.65 s) but crawled along the first cylinder at 0.05–0.1 m/s for
+about 15 s while λ pulsed: the straight nominal pushes into the cylinder, the straight-away escape pushes out, and the
+vehicle slides round only slowly. Escape variants at other angles were never used, because equal blends go to the
+earlier variant (the straight-away one). STRIKE's other selection rule, `select_by: "deviation"` (the certified
+candidate whose first command is closest to the nominal's, |u − u_nom| / scale, within the ramp's allowance), now an
+`escape` key (off by default; `OnlineFilter._select_smooth`, the variants' backup commands at x in one
+`backup_command_rows` call), lets the filter take the sideways escape that leans toward the goal, so the vehicle
+slides round the cylinder at the escape speed. Final `escape` (Tarot family YAML):
+`{"escape_speed": 0.5, "k_att": 3.0, "tilt_max_deg": 8.0, "a_evade": 1.0, "lam_rise_max": 0.15, "select_by":
+"deviation", "prefer_committed_variant": true, "escape_variants": [[0.5, 90], [0.5, -90]], "lqr_alternative": false}`.
+
+Sweep (simulation, 120 s episodes, 20 per fixed course, 100 random; `results/cyl_online/family/smooth_screen.csv`,
+`smooth_round2.csv`; creep = share of time below 0.15 m/s more than 1 m from the goal, after the first 2 s):
+
+| course | ramp 0.25: time (max) / creep / switches | final: time (max) / creep / switches |
+|---|---|---|
+| O3-Tarot | 19.1 (20.6) s / 0.52 / 2.39 per s | 14.1 (15.2) s / 0.17 / 1.48 per s |
+| 11/21 two cylinders | 36.0 (46.4) s / 0.60 / 2.83 per s | 21.8 (24.2) s / 0.20 / 1.80 per s |
+| S1 | 16.2 (17.5) s / 0.37 / 1.82 per s | 13.1 (13.6) s / 0.05 / 1.07 per s |
+| random (100) | 31.9 (61.1) s / 0.06 / 0.53 per s | 30.4 (41.5) s / 0.01 / 0.30 per s |
+
+All 100 %, no contact; final tilt ≤ 7.2°, clearance 0.28–0.30 m. On the two-cylinder layout the final family took the
++90° escape in 69 % of its backup decisions, −90° in 14 %, straight away 17 %. ±60° and ±75° behave like ±90°; ±45° a
+little worse; the hover-LQR variant adds nothing here (dropped: one variant fewer); ramp 0 brings the chatter back
+(two-cylinder 7.9 switches/s), ramp 0.10 is smoother but slower in the worst case, 0.15 is in between. No effect:
+σ trigger range, `push_dist`, `slide_along`, `learned_alone`, angled variants without deviation, deviation without
+angled variants. Worse: lower cruise (slower, more creep), escape 0.3 m/s (slower), escape 0.7 m/s (tilt 10°,
+clearance 0.18–0.21 m), three blends (more switches, more rollouts). Velocity jerk hardly changes; the gain is the
+crawl and the switching.
+
+Checks: bridge with the stand-in PX4 (two cylinders): ramp 0.25 92 switches, 33.8 s, creep 0.60; final 40 switches,
+22.0 s, creep 0.16, 550/550 steps, tilt 5.6°, clearance 0.31 m (`results/cyl_online/family/bridge_two_cyl_dev90.png`).
+Laptop SITL (Gazebo x500, 12/12): 22.06 s, no crawl, clearance about 0.35 m. Pi decision time, estimated from the
+sandbox with the 11/21 calibration (worst case, ×1.5; `smooth_pi_timing.csv`): final about 10 ms median, 16 ms p99
+(ramp-only about 6 / 11 ms); measured on the Pi by `scripts/pi_compute_bench/family_bench.sh` (runbook B2, pass:
+worst p99 ≤ 20 ms, max ≤ 30 ms) and the whole step by `tools/bench_fake.py` (runbook B3, max < 40 ms). Remaining:
+λ still dips to the backup about every half second while the vehicle slides round a cylinder (each time λ returns
+to 1 the straight nominal points into the cylinder again); left for later.
 
 ## 7. Files
 
@@ -614,6 +710,7 @@ Decision median 1.6-2.8 ms, max 6.4 ms; whole step max 9-14 ms against 40 ms; ev
 | `ps2rl/online/fast.py` | the compiled rollouts (numba) |
 | `ps2rl/online/escape.py` | STRIKE's escape family for `backup_family: strike` (section 6b) |
 | `scripts/check_cyl_escape.py` | the family's numba rollouts vs a numpy reference |
+| `scripts/check_cyl_smoothing.py` | the blend ramp / escape latch / deviation selection vs STRIKE's rule |
 | `scripts/pi_compute_bench/` | Pi decision-time benchmarks (`pi_compute_bench.sh`: lambda / backup grid; `family_bench.sh`: the family) |
 | `results/cyl_online/family/` | family simulations, escape speeds, trajectories, Pi estimates |
 | `ps2rl/online/nominal.py` | go-to-goal + heading search |

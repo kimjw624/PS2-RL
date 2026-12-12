@@ -70,7 +70,8 @@ def simulate(flight: dict, episodes: int, seed: int) -> dict:
     goal = np.tile(np.asarray(course["goal"], float)[None], (E, 1))
     eps = Episodes(x0=x0, goal=goal, obst=obst)
     sc = SceneConfig(kind="one", z=z, sensing_range=float(rt["sensing_range"]), goal_radius=float(rt["goal_radius"]),
-                     start_speed=(0.0, 0.0), episode_sec=40.0)
+                     start_speed=(0.0, 0.0),
+                     episode_sec=max(40.0, float((s.get("flight_config") or {}).get("policy_timeout") or 40.0)))   # slow flights
     nom = Nominal(m, NominalConfig(**ncfg) if ncfg else NominalConfig(cruise=float(rt["cruise"]), margin=float(rt["search_margin"]),
                                                                       search=nominal == "planner"))
     hold = int(rt.get("hold") or round(float(rt.get("control_period", m.dt)) / m.dt))    # records before 2026-11-20 15:00: 1
